@@ -596,6 +596,12 @@ def agy_env(cfg, name):
         env["USERPROFILE"] = str(home)
         env["APPDATA"] = str(home / "AppData" / "Roaming")
         (home / "AppData" / "Roaming").mkdir(parents=True, exist_ok=True)
+        # agy stores its token in ONE Windows Credential Manager entry (gemini:antigravity) shared by every
+        # HOME, so a second account would silently reuse the first one's sign-in. agy skips the OS keyring
+        # when it thinks it runs over SSH and uses file storage under this account's HOME instead.
+        env.setdefault("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")
+        env.setdefault("SSH_CLIENT", "127.0.0.1 0 22")
+        env.setdefault("SSH_TTY", "/dev/pts/0")
     env["HX_REAL_HOME"] = str(REAL_HOME)
     env["HX_ACCOUNT"] = name
     return env

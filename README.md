@@ -15,6 +15,21 @@ gh auth login
 ```
 업데이트는 `git -C ~/Developer/hx pull` 이면 끝 (돌고 있는 배정기는 쉬는 틈에 새 코드로 재시작한다).
 
+### Windows 참고
+PowerShell에서 아래처럼 설치한다 (Windows Terminal 권장).
+```powershell
+git clone https://github.com/vvhynot/hx "$HOME\Developer\hx"   # PowerShell은 따옴표 안의 ~를 펼쳐 주지 않아서 $HOME을 쓴다
+powershell -ExecutionPolicy Bypass -File "$HOME\Developer\hx\install.ps1"   # hx.cmd + ~\.hx 준비, PATH 등록
+powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"   # herdr CLI
+```
+- **herdr는 CLI를 설치해야 한다.** herdr.dev 첫 화면의 Windows 명령은 별개 제품인 데스크톱 앱(`herdr-app.exe`, `hc.exe`)이라 `herdr server`가 없다. 설치 후 새 터미널에서 `herdr --version`이 나오는지 확인한다.
+- `hx`는 PowerShell/cmd에서 실행한다 (`~\.local\bin\hx.cmd`). Git Bash에는 같은 이름의 셸 스크립트가 따로 있을 수 있어서 옛 사본이 돌 수 있다.
+- **agy 계정은 계정마다 로그인이 따로 저장된다.** agy는 토큰을 Windows 자격 증명 관리자의 항목 하나(`gemini:antigravity`)에 넣는데, 이건 `HOME`을 바꿔도 모든 계정이 같이 쓴다. 그래서 hx가 Windows에서 agy를 띄울 때 SSH 환경변수를 줘서, agy가 키링을 건너뛰고 `~\.hx\accounts\accN\home` 아래 파일에 토큰을 저장하게 한다.
+  - 이 모드에서는 로그인 때 브라우저가 자동으로 안 열리고 URL을 열어 코드를 붙여넣으라고 할 수 있다.
+  - 토큰이 평문 파일로 저장되므로 `~\.hx\accounts` 폴더를 다른 사람과 공유하지 않는다.
+  - 이 방식을 넣기 전에 만든 agy 계정은 모두 같은 로그인을 읽고 있으니 `hx auth login accN`으로 한 번씩 다시 로그인한다 (계정 선택 화면에서 원하는 Google 계정을 직접 고른다).
+- herdr의 `terminal attach`는 Windows에서 지원되지 않는다.
+
 ## 2. 워커 계정 추가
 opencode의 `auth login`이나 pi의 `/login`처럼 **어떤 서비스 계정인지 고르고 → 로그인**하면 된다.
 ```bash
