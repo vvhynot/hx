@@ -74,6 +74,9 @@ DEFAULT_CONFIG = {
     # app lists them as agents under their task tab. Only with the hc backend; also settable per repo in
     # <repo>/.hx/settings.json. Experimental: completion is "the agent's turn ended", the report is a file.
     "agy_interactive": False,
+    # same for Claude Code workers (`claude:*` models): an interactive claude in a child terminal listed under the
+    # leader in the herdr app instead of `claude -p`. Needs the hc backend; also settable per repo.
+    "claude_interactive": False,
     # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
     "accounts": [],
     # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
@@ -1585,10 +1588,12 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
 
 
 def agy_interactive(cfg, repo, model):
-    """True if this run should use an interactive agy in a child hc terminal (see run_agent_interactive)."""
-    if parse_model(model)[0] != "antigravity":
+    """True if this run should use an interactive agent (agy / claude) in a child hc terminal
+    (see run_agent_interactive)."""
+    key = {"antigravity": "agy_interactive", "claude": "claude_interactive"}.get(parse_model(model)[0])
+    if not key:
         return False
-    on = read_json(repo.settings_path, {}).get("agy_interactive", cfg.get("agy_interactive"))
+    on = read_json(repo.settings_path, {}).get(key, cfg.get(key))
     if not on or str(on).lower() in ("0", "false", "no", "off"):
         return False
     return bool(os.environ.get("HC_TERMINAL_ID") and read_json(repo.session, {}).get("mux") == "hc" and hc_bin())
@@ -1611,23 +1616,63 @@ def _launcher_script(env, wt, agy, argv, path):
     return ["sh", str(path)]
 
 
+def claude_seed_config(account, *dirs):
+    """An interactive claude asks first-run questions (theme, trust this folder, accept bypass-permissions) that
+    `claude -p` never does. Answer them in the account's own config dir so the worker doesn't sit at a dialog."""
+    d = acc_dir(account) / "claude"
+    with flock(d / ".hx-seed.lock"):
+        p = d / ".claude.json"
+        data = read_json(p, {}) or {}
+        data.setdefault("theme", "dark")
+        data["hasCompletedOnboarding"] = True
+        data["bypassPermissionsModeAccepted"] = True
+        projects = data.setdefault("projects", {})
+        for d_ in dirs:
+            for key in {str(d_), str(d_).replace("\\", "/")}:
+                projects.setdefault(key, {}).update(hasTrustDialogAccepted=True, hasCompletedProjectOnboarding=True)
+        write_json(p, data)
+        sp = d / "settings.json"
+        st = read_json(sp, {}) or {}
+        if not st.get("skipDangerousModePermissionPrompt"):
+            st["skipDangerousModePermissionPrompt"] = True
+            write_json(sp, st)
+
+
 def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
     """Run an Antigravity worker as an interactive `agy` in a child terminal of this task's terminal.
     The herdr app recognises interactive agy (not `agy -p`) as an agent, so it is listed as a sub-agent of the
     task tab. Done = the agent's turn ends; its report is read from a file it is told to write (else the screen).
     Returns None if the terminal can't be started (the caller then falls back to `agy -p`)."""
     tid = t["id"]
-    _, m = parse_model(model)
+    kind, m = parse_model(model)
     report = repo.dir / "reports" / f"{tid}-a{attempt_no}.md"
     report.parent.mkdir(parents=True, exist_ok=True)
     report.unlink(missing_ok=True)
     full = (prompt + f"\n\nWhen you are completely done, write your final report (in the format asked above) to "
             f"this file: {report}\nThen stop and wait. Do not ask questions; nobody will answer.")
-    argv = (["--model", m] if m not in ("", "default") else []) + ["--dangerously-skip-permissions",
-            "--add-dir", str(wt), "-i", full]
+    if kind == "claude":
+        # Windows .cmd shims cut a multi-line argument at its first newline: give claude the task as a file and
+        # a one-line instruction
+        pfile = repo.dir / "prompts" / f"{tid}-a{attempt_no}.md"
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text(full, encoding="utf-8")
+        try:
+            claude_seed_config(account, wt, repo.root)
+        except OSError as e:
+            print(f"[{ts()}] could not prepare the claude config ({e}) — using `claude -p`")
+            return None
+        mm, _, effort = m.partition("@")
+        # no --add-dir: it asks "do you trust this directory?" for every new one, and bypass mode doesn't need it
+        argv = ["--dangerously-skip-permissions"] \
+            + (["--model", mm] if mm not in ("", "default") else []) + (["--effort", effort] if effort else []) \
+            + [f"Read the file {pfile} and carry out the task it describes exactly, including where it says to "
+               f"write the final report."]
+    else:
+        argv = (["--model", m] if m not in ("", "default") else []) + ["--dangerously-skip-permissions",
+                "--add-dir", str(wt), "-i", full]
     script = repo.dir / "agent" / f"{tid}-a{attempt_no}"
     script.parent.mkdir(parents=True, exist_ok=True)
-    launcher = _launcher_script(account_env(cfg, account), wt, agent_bin(cfg, "antigravity"), argv,
+    launcher = _launcher_script(account_env(cfg, account), wt, agent_bin(cfg, kind), argv,
                                 script.with_suffix(".ps1" if WIN else ".sh"))
     # The app nests a terminal that has no window label (no herdr.space) under its parent agent in the Agents
     # list. Parent = the leader, so the worker shows up beneath it; --outlive-parent keeps the run going if the
@@ -1639,14 +1684,14 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                   *place, *launcher)
     addr = (res or {}).get("address")
     if not addr:
-        print(f"[{ts()}] could not start an agy terminal ({err[:160]}) — using `agy -p`")
+        print(f"[{ts()}] could not start an interactive {kind} terminal ({err[:160]}) — using the print mode")
         return None
     limit = duration_sec(cfg["task_timeout"]) + 120
     start, seen_working, done_at, blocked_at = now(), False, None, None
     status, cancelled, timed_out, rc, why = None, False, False, 0, ""
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
-        print(f"▶ interactive agy in terminal {addr} (a sub-agent of this tab); report → {report.name}")
+        print(f"▶ interactive {kind} in terminal {addr} (listed under the leader in the app); report → {report.name}")
         while True:
             time.sleep(2)
             if read_json(repo.tpath(tid), {}).get("status") == "cancelled":
@@ -1660,22 +1705,22 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
             if not info or info.get("state") != "live":
                 full_info = hc_term(addr) or {}
                 rc = full_info.get("exit_code") or 1
-                why = "agy exited before finishing"
+                why = f"{kind} exited before finishing"
                 break
             status = info.get("status")
             if status == "working":
                 seen_working, done_at, blocked_at = True, None, None
-            elif status == "done" and (seen_working or info.get("turn", 0) >= 1):
+            elif status in ("done", "idle") and (seen_working or info.get("turn", 0) >= 1):
                 done_at = done_at or now()
                 if now() - done_at >= (3 if report.exists() else 8):
                     break
             elif status == "blocked":
                 blocked_at = blocked_at or now()
                 if now() - blocked_at > 120:
-                    rc, why = 1, "agy is waiting at a dialog (see its terminal)"
+                    rc, why = 1, f"{kind} is waiting at a dialog (see its terminal)"
                     break
             elif status == "error":
-                rc, why = 1, "agy reported an error"
+                rc, why = 1, f"{kind} reported an error"
                 break
         screen = hc_text("read", "--lines", "300", addr)
         if report.exists():
