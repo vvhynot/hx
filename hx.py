@@ -159,7 +159,24 @@ def write_json(p, data):
     tmp = p.with_suffix(p.suffix + f".tmp{os.getpid()}")
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, p)
+    # On Windows, os.replace is refused (WinError 5/32) while another process has the target open, e.g. a
+    # concurrent `hx ls` reading it. That is momentary: retry, and as a last resort write in place.
+    for attempt in range(12):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            if not WIN:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        with open(p, "w") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 @contextmanager
