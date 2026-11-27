@@ -2132,7 +2132,8 @@ def auth_add(cfg, a):
     kind = norm_kind(a.kind) if a.kind else None
     if not kind:
         if not tty:
-            die(f"--kind is required ({' | '.join(kinds)})")
+            die("this needs an interactive terminal (sign-in opens a browser / prompts) — run `hx auth add` in "
+                f"Terminal, or pick the agent up front: hx auth add --kind <{' | '.join(kinds)}>")
         print(f"{C['B']}Which agent is the new account for?{C['0']}")
         for i, k in enumerate(kinds, 1):
             have = sum(1 for x in cfg["accounts"] if acc_kind(x) == k)
