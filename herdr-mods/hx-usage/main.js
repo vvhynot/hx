@@ -85,8 +85,11 @@ export default class HxUsage extends View {
         // third-party models only exist on the pro plan
         const kinds = a.plan === "pro" ? [["gem", "Gemini"], ["3p", "서드파티"]] : [["gem", "Gemini"]];
         const g = a.agy ?? {};
-        five = kinds.map(([k, l]) => bar(`${a.name}-5-${k}`, l, g[k]?.h5 ?? null));
-        week = kinds.map(([k, l]) => bar(`${a.name}-w-${k}`, l, g[k]?.week ?? null));
+        const why = { "not signed in": "로그인 필요", "token expired": "토큰 만료 (워커가 돌면 갱신)" }[g.error] ?? g.error;
+        five = kinds.map(([k, l]) => bar(`${a.name}-5-${k}`, l, g[k]?.h5 ?? null,
+          g.error ? why : g[k]?.resets_at ? `${until(g[k].resets_at, d.now)} 초기화` : null));
+        // Antigravity's quota API only reports the rolling 5h window
+        week = kinds.map(([k, l]) => bar(`${a.name}-w-${k}`, l, null, "주간 한도는 조회 불가"));
       }
       cards.push(v_flex().id(`card-${a.name}`).flex_none().p(12).gap(10).rounded(8).bg(t.raised).border_1().border_color(t.input)
         .child(head)

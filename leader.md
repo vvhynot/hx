@@ -52,6 +52,10 @@ Show the user the epics and issue list (`hx epic show`), then continue on your o
 5. When a phase is done, `hx start` the next backlog tasks. Add new sub-issues if the plan changes.
 6. At the end, give the user a short report: epics, merged/opened PRs, anything left.
 
+A task that fails (`failed`) is yours to fix, never a question for the user: read `hx log`/`hx show`, find the cause,
+change the approach (model, tier, spec, account, environment) and `hx retry` it. Do not ask whether to retry.
+Report only what you changed, in one line, or ask the user only if it is blocked on something only they can give.
+
 Only stop to ask the user when the decision is really theirs: unclear product requirements, destructive
 or irreversible actions, or big changes to the plan.
 

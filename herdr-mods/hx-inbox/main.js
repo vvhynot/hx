@@ -9,6 +9,7 @@ import { agents, spaces, run, exec, hc, theme, window, openOverlay } from "herdr
 
 const open = (p) => openOverlay({ mod: "hx-inbox-act", kind: "dialog", props: p, width: 640, height: 520 });
 
+const SHOW_FAILED_TASKS = false;
 const TASK_LABEL = { review: "승인 대기", pr: "PR 병합 대기", failed: "실패 · 재시도?" };
 const TASK_COLOR = { review: "blocked", pr: "done", failed: "blocked" };
 
@@ -33,7 +34,9 @@ export default class HxInbox extends View {
     cx.spawn(async (cx) => {
       try {
         const found = [];
-        for (const sp of repos) {
+        // Tasks never need the person: the leader reviews, merges and retries failures itself.
+        // Flip to true to list `failed` tasks again.
+        for (const sp of SHOW_FAILED_TASKS ? repos : []) {
           // run where the repo lives; a Windows folder (C:\…) needs cmd for hx.cmd
           const win = /^[A-Za-z]:[\\/]/.test(sp.folder);
           const r = await exec(win ? "cmd" : "hx", win ? ["/c", "hx", "-C", sp.folder, "ls"] : ["-C", sp.folder, "ls"],

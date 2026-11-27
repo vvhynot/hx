@@ -2769,6 +2769,45 @@ def claude_usage(name):
     return data
 
 
+def agy_usage(name):
+    """Antigravity quota per model family: gem = Google's own models, tp = third-party (Claude / GPT-OSS).
+    Uses the account's own sign-in token against Cloud Code's fetchAvailableModels (what agy itself does);
+    the API only reports the rolling 5h window. Cached 60s. {"error": ...} when it can't be read."""
+    cache = acc_dir(name) / "usage.json"
+    c = read_json(cache, {})
+    if now() - c.get("at", 0) < 60:
+        return c.get("data")
+    tok = acc_dir(name) / "home" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    try:
+        t = json.loads(tok.read_text(encoding="utf-8"))["token"]
+    except (OSError, ValueError, KeyError):
+        return {"error": "not signed in"}
+    try:
+        exp = datetime.datetime.fromisoformat(t["expiry"]).timestamp()
+        if exp < now():
+            return {"error": "token expired"}
+        hdr = "\n".join([f"Authorization: Bearer {t['access_token']}", "Content-Type: application/json",
+                         "User-Agent: antigravity", ""])
+        r = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
+                            "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"],
+                           input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)  # token via stdin
+        models = json.loads(r.stdout)["models"]
+        fam = {}
+        for m in models.values():
+            q = m.get("quotaInfo") or {}
+            if "remainingFraction" not in q or not m.get("displayName"):
+                continue
+            k = "gem" if m.get("modelProvider") == "MODEL_PROVIDER_GOOGLE" else "tp"
+            f = fam.setdefault(k, {"left": 1.0, "reset": ""})
+            f["left"] = min(f["left"], q["remainingFraction"])  # the scarcest model of the family
+            f["reset"] = max(f["reset"], q.get("resetTime", ""))
+        data = {k: {"h5": round((1 - v["left"]) * 100, 1), "resets_at": v["reset"]} for k, v in fam.items()}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return c.get("data") or {"error": "unavailable"}
+    write_json(cache, {"at": now(), "data": data})
+    return data
+
+
 def cmd_accounts(a, cfg=None):
     cfg = cfg or load_config()
     st = acc_state_load()
@@ -2782,6 +2821,7 @@ def cmd_accounts(a, cfg=None):
                          "families": e["by_family"],
                          "plan": (acc_dir(name) / "plan").read_text().strip() if (acc_dir(name) / "plan").exists() else "",
                          "usage": claude_usage(name) if acc_kind(name) == "claude" else None,
+                         "agy": agy_usage(name) if acc_kind(name) == "antigravity" else None,
                          "cooldown": {f: u for f, u in e["cooldown"].items() if u > now()}})
         repo = None
         try:
