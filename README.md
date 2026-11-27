@@ -136,7 +136,7 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Hydrogen�
 - `hx auth add`에서도 플랜을 묻는다 (`--plan pro`).
 
 - 모두 막히면 비상용 `fallback_models`(Claude 구독의 Sonnet).
-- Claude Pro 구독에는 Fable이 포함되지 않는다 (추가 크레딧 필요) — Max 이상이면 hard 맨 앞에 `claude:fable`을 넣어도 된다.
+- Claude Pro 구독에는 Fable이 포함되지 않는다 (추가 크레딧 필요). Fable을 쓸 수 있는 계정이면 hard 맨 앞에 `claude:fable`을 넣으면 된다.
 - 모델 이름: 그냥 쓰면 Antigravity 모델, 다른 에이전트는 `에이전트:모델` — `claude:opus`, `claude:sonnet`, `codex:default`,
   `opencode:anthropic/claude-sonnet-4-6`, `pi:default` (`default` = 그 CLI의 기본 모델). Claude Code 계정의 `opus`/`sonnet`은 항상 최신 모델로 연결된다.
 - `hx auth add`로 Claude/Codex 등 계정을 추가하면 어느 등급에 넣을지 물어본다 (맨 뒤에 추가 — 순서는 config에서 바꾼다).
