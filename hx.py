@@ -70,19 +70,21 @@ DEFAULT_CONFIG = {
     # Plain IDs are Antigravity models; other agents use "<agent>:<model>" — claude:opus, codex:default,
     # opencode:anthropic/claude-sonnet-4-6, pi:default ("default" = that CLI's own default model).
     "tiers": {
-        "hard": ["gemini-4-carbon-high", "gemini-4-neon-high", "claude-opus-5-5-high", "gemini-4-hydrogen-xhigh"],
-        "normal": ["gemini-4-hydrogen-high"],
-        "easy": ["gemini-4-hydrogen-low"],
+        "hard": ["claude-opus-5-5-high", "gemini-4-carbon-high", "claude:opus", "gemini-4-neon-high",
+                 "gemini-4-hydrogen-xhigh"],
+        "normal": ["gemini-4-hydrogen-high", "claude:sonnet", "claude-sonnet-5-5-medium"],
+        "easy": ["gemini-4-hydrogen-low", "claude:haiku"],
     },
     # used only when every account is out of quota for all of a tier's models
-    "fallback_models": ["claude-sonnet-5-5-high"],
+    "fallback_models": ["claude:sonnet"],
     # what each plan may run (patterns on model IDs; agy's own list still applies) and its rank: when several
     # accounts can run a model, the lowest rank goes first, so paid quota is kept for what only it can do.
     # Set an account's plan with `hx auth plan acc3 pro`; accounts without a plan run anything at rank 0.
     "plans": {
         "free": {"rank": 1, "models": ["gemini-4-hydrogen-*"]},  # Google AI Free / Plus: Hydrogen only
         "plus": {"rank": 2, "models": ["gemini-4-hydrogen-*"]},
-        "pro": {"rank": 3, "models": ["*"]},
+        # pro leaves Hydrogen to the cheaper accounts: its Gemini quota is shared with Carbon/Neon
+        "pro": {"rank": 3, "models": ["gemini-4-carbon-*", "gemini-4-neon-*", "claude-*"]},
     },
     "task_timeout": "60m",
     "quota_cooldown_min": 30,
@@ -1291,7 +1293,8 @@ def classify_error(cfg, rc, out):
     if any(p in tail for p in cfg.get("account_error_patterns", []) + AGENT_AUTH_ERRORS):
         return "account"
     code, status = info.get("error_code"), str(info.get("status", "")).upper()
-    if code == 429 or status == "RESOURCE_EXHAUSTED" or any(p.lower() in tail for p in cfg["quota_patterns"]):
+    if code == 429 or status == "RESOURCE_EXHAUSTED" or any(p.lower() in tail for p in cfg["quota_patterns"]) \
+            or "out of usage credits" in tail or "hit your limit" in tail:
         return "quota"
     if info.get("retryable") or code in (500, 502, 503, 504) or status in ("UNAVAILABLE", "DEADLINE_EXCEEDED"):
         return "capacity"

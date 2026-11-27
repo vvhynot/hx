@@ -5,20 +5,24 @@
   "accounts": [],
   "tiers": {
     "hard": [
-      "gemini-4-carbon-high",
-      "gemini-4-neon-high",
       "claude-opus-5-5-high",
+      "gemini-4-carbon-high",
+      "claude:opus",
+      "gemini-4-neon-high",
       "gemini-4-hydrogen-xhigh"
     ],
     "normal": [
-      "gemini-4-hydrogen-high"
+      "gemini-4-hydrogen-high",
+      "claude:sonnet",
+      "claude-sonnet-5-5-medium"
     ],
     "easy": [
-      "gemini-4-hydrogen-low"
+      "gemini-4-hydrogen-low",
+      "claude:haiku"
     ]
   },
   "fallback_models": [
-    "claude-sonnet-5-5-high"
+    "claude:sonnet"
   ],
   "auto_push": true,
   "push_remote": "origin",
@@ -53,7 +57,9 @@
     "pro": {
       "rank": 3,
       "models": [
-        "*"
+        "gemini-4-carbon-*",
+        "gemini-4-neon-*",
+        "claude-*"
       ]
     }
   }

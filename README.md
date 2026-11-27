@@ -116,18 +116,18 @@ hx sync                            # PR 머지 여부 바로 확인
 ## 8. 모델 규칙 (`~/.hx/config.json`의 `tiers`)
 앞 모델의 쿼터가 **모든 계정에서** 떨어지면 다음 모델로 넘어간다. 그 에이전트 계정이 없거나 agy가 제공하지 않는 모델은 건너뛴다.
 
-| 난이도 | 기본 순서 |
-|---|---|
-| hard | Gemini 4 Carbon High → Gemini 4 Neon High → Claude Opus 5.5 High → Gemini 4 Hydrogen XHigh |
-| normal | Gemini 4 Hydrogen High |
-| easy | Gemini 4 Hydrogen Low |
+| 난이도 | 기본 순서 | 이유 |
+|---|---|---|
+| hard | Claude Opus 5.5 High → Gemini 4 Carbon High → Claude Opus 5.5 (Claude 구독) → Gemini 4 Neon High → Hydrogen XHigh | 코딩 최상위 두 모델(Opus 5.5 ≈ Carbon)을 서로 다른 할당량(Antigravity Claude / Antigravity Gemini / Claude 구독)으로 번갈아 둬서 어려운 작업이 오래 이어지게 |
+| normal | Gemini 4 Hydrogen High → Claude Sonnet 5.5 (Claude 구독) → Claude Sonnet 5.5 Medium | 빠르고 싼 Hydrogen을 Plus 계정에서 먼저, 막히면 Sonnet |
+| easy | Gemini 4 Hydrogen Low → Claude Haiku 5.5 (Claude 구독) | 짧고 기계적인 작업 |
 
 ### 플랜 (계정마다 쓸 수 있는 모델)
 Antigravity는 플랜마다 모델이 다르다 (2026-11-30부터 Free/Plus는 Hydrogen만, Pro는 Neon·Carbon·Hydrogen + Claude 5.5).
 ```bash
 hx auth plan                 # 플랜과 계정별 지정 보기
 hx auth plan acc1 plus       # free / plus: gemini-4-hydrogen-* 만 (rank 1 / 2)
-hx auth plan acc3 pro        # pro: 전부 (rank 3)
+hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Hydrogen은 Plus 계정에 맡긴다
 ```
 - 계정이 쓸 수 있는 모델 = agy가 그 계정에 주는 목록 ∩ 플랜이 허용하는 패턴. 플랜은 config의 `plans`에서 고친다.
 - 여러 계정이 같은 모델을 쓸 수 있으면 **rank가 낮은 플랜부터** 쓴다. 그래서 Hydrogen은 무료 계정들이 먼저 맡고,
@@ -135,7 +135,8 @@ hx auth plan acc3 pro        # pro: 전부 (rank 3)
 - Claude 모델은 Gemini와 할당량이 따로라서, 유료 계정의 Claude 5.5는 Gemini 할당량과 별개로 쓸 수 있다.
 - `hx auth add`에서도 플랜을 묻는다 (`--plan pro`).
 
-- 모두 막히면 비상용 `fallback_models`(Claude Sonnet 5.5).
+- 모두 막히면 비상용 `fallback_models`(Claude 구독의 Sonnet).
+- Claude Pro 구독에는 Fable이 포함되지 않는다 (추가 크레딧 필요) — Max 이상이면 hard 맨 앞에 `claude:fable`을 넣어도 된다.
 - 모델 이름: 그냥 쓰면 Antigravity 모델, 다른 에이전트는 `에이전트:모델` — `claude:opus`, `claude:sonnet`, `codex:default`,
   `opencode:anthropic/claude-sonnet-4-6`, `pi:default` (`default` = 그 CLI의 기본 모델). Claude Code 계정의 `opus`/`sonnet`은 항상 최신 모델로 연결된다.
 - `hx auth add`로 Claude/Codex 등 계정을 추가하면 어느 등급에 넣을지 물어본다 (맨 뒤에 추가 — 순서는 config에서 바꾼다).
