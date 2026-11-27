@@ -188,3 +188,14 @@ hx machines --push                   # git 없이 코드를 복사하고 싶을 
 ```
 - 각 컴퓨터는 자기 계정 로그인, 설정, 사용량 기록을 따로 가진다. 저장소는 양쪽에 각각 클론돼 있어야 한다.
 - macOS의 herdr 서버는 Mac에서 직접 켜 두는 게 좋다. SSH로 켜면 키체인에 저장된 로그인이 그 서버의 워커에서 안 될 수 있다.
+
+## 12. Claude Code 스킬 (`hx-team`)
+Claude Code가 이 팀을 `hx` CLI로 조종하게 하는 스킬이 [`skills/hx-team/`](skills/hx-team/SKILL.md)에 있다 (상태 확인, 태스크 만들기, 리뷰·승인·반려, 계정 점검).
+`hx up`·`hx approve`처럼 할당량을 쓰거나 PR/머지가 일어나는 일은 사용자에게 먼저 확인하고, 모드는 바꾸지 않는다.
+```bash
+# macOS / Linux
+mkdir -p ~/.claude/skills && ln -s ~/Developer/hx/skills/hx-team ~/.claude/skills/hx-team
+# Windows (PowerShell)
+Copy-Item -Recurse "$HOME\Developer\hx\skills\hx-team" "$HOME\.claude\skills\hx-team"
+```
+Windows는 심볼릭 링크 권한 때문에 복사를 권장한다 (업데이트 후 다시 복사).
