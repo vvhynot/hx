@@ -32,6 +32,16 @@ export default class HxUsage extends View {
     cx.spawn(async (cx) => {
       const errs = [];
       let data = null;
+      // This computer's own accounts first (the app on a Mac reads the Mac's accounts, on Windows the PC's);
+      // the hx spaces below are the fallback and where the leader's usage comes from.
+      let local = null;
+      for (const [cmd, args] of [["cmd", ["/c", "hx", "accounts", "--json"]], ["hx", ["accounts", "--json"]]]) {
+        try {
+          const r = await exec(cmd, args, { timeout: 30000 });
+          local = JSON.parse(r.stdout.slice(r.stdout.indexOf("{")));
+          break;
+        } catch (_e) { /* wrong shell for this OS: try the other */ }
+      }
       for (const sp of repos) {
         try {
           const win = /^[A-Za-z]:/.test(sp.folder);
@@ -43,6 +53,7 @@ export default class HxUsage extends View {
           errs.push(`${sp.name}: ${String(e).slice(0, 70)}`);
         }
       }
+      if (local) data = { ...(data ?? local), accounts: local.accounts, now: local.now };
       if (data) this.data = data;
       this.err = data ? "" : errs.join(" | ") || "hx 스페이스가 없어요";
       this.busy = false;
@@ -83,7 +94,7 @@ export default class HxUsage extends View {
         week = [bar(`${a.name}-w`, "Claude", u?.week.pct ?? null, u ? `${until(u.week.resets_at, d.now)} 초기화` : null)];
       } else {
         // third-party models only exist on the pro plan
-        const kinds = a.plan === "pro" ? [["gem", "Gemini"], ["3p", "서드파티"]] : [["gem", "Gemini"]];
+        const kinds = a.plan === "pro" ? [["gem", "Gemini"], ["tp", "서드파티"]] : [["gem", "Gemini"]];
         const g = a.agy ?? {};
         const why = { "not signed in": "로그인 필요", "token expired": "토큰 만료 (워커가 돌면 갱신)" }[g.error] ?? g.error;
         five = kinds.map(([k, l]) => bar(`${a.name}-5-${k}`, l, g[k]?.h5 ?? null,

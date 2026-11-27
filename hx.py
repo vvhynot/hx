@@ -9,8 +9,10 @@ Accounts: every account keeps its sign-in in its own directory (~/.hx/accounts/<
           balanced automatically. `hx auth add` sets up a new one.
 """
 import argparse
+import base64
 import datetime
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -2754,8 +2756,16 @@ def claude_usage(name):
     if now() - c.get("at", 0) < 60:
         return c.get("data")
     try:
-        cred = json.loads((acc_dir(name) / "claude" / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
-        hdr = "\n".join([f"Authorization: Bearer {cred['accessToken']}", "anthropic-beta: oauth-2025-04-20",
+        cfgdir = acc_dir(name) / "claude"
+        if MAC:  # Claude Code keeps it in the login keychain, keyed by a hash of CLAUDE_CONFIG_DIR
+            svc = "Claude Code-credentials-" + hashlib.sha256(str(cfgdir).encode()).hexdigest()[:8]
+            r = subprocess.run(["security", "find-generic-password", "-s", svc, "-w"], capture_output=True, text=True, timeout=10)
+            if r.returncode or not r.stdout.strip():
+                return c.get("data")
+            cred = json.loads(r.stdout.strip())["claudeAiOauth"]
+        else:
+            cred = json.loads((cfgdir / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+        hdr ="\n".join([f"Authorization: Bearer {cred['accessToken']}", "anthropic-beta: oauth-2025-04-20",
                          "User-Agent: claude-code/2", ""])
         r = subprocess.run(["curl", "-sS", "-m", "15", "-H", "@-", "https://api.anthropic.com/api/oauth/usage"],
                            input=hdr, capture_output=True, text=True, timeout=20)  # token via stdin, not argv
@@ -2779,8 +2789,22 @@ def agy_usage(name):
         return c.get("data")
     tok = acc_dir(name) / "home" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     try:
-        t = json.loads(tok.read_text(encoding="utf-8"))["token"]
-    except (OSError, ValueError, KeyError):
+        if MAC:  # macOS: agy keeps the token in the account's own keychain (see ensure_keychain), go-keyring format
+            home = acc_dir(name) / "home"
+            kc = str(home / "Library" / "Keychains" / "hx.keychain-db")
+            env = dict(os.environ, HOME=str(home))
+            subprocess.run(["security", "unlock-keychain", "-p", KEYCHAIN_PW, kc], env=env, capture_output=True, timeout=10)
+            r = subprocess.run(["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w", kc],
+                               env=env, capture_output=True, text=True, timeout=10)
+            v = r.stdout.strip()
+            if r.returncode or not v:
+                return {"error": "not signed in"}
+            if v.startswith("go-keyring-base64:"):
+                v = v[len("go-keyring-base64:"):]
+            t = json.loads(base64.b64decode(v))["token"]
+        else:
+            t = json.loads(tok.read_text(encoding="utf-8"))["token"]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return {"error": "not signed in"}
     try:
         exp = datetime.datetime.fromisoformat(t["expiry"]).timestamp()
