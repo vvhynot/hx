@@ -29,6 +29,7 @@
   "pr_sync_sec": 300,
   "prevent_sleep": true,
   "mux": "auto",
+  "agy_interactive": false,
   "herdr_session": "",
   "machines": {
     "mac": {

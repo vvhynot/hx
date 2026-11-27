@@ -70,6 +70,10 @@ DEFAULT_CONFIG = {
     #             else herdr.  (`hx up --mux hc|herdr` overrides it for one start)
     # Optional "hc_path" / "herdr_app_path" point at the binaries when they are not on PATH.
     "mux": "auto",
+    # Antigravity workers run as an interactive `agy` in a child terminal (instead of `agy -p`) so the herdr
+    # app lists them as agents under their task tab. Only with the hc backend; also settable per repo in
+    # <repo>/.hx/settings.json. Experimental: completion is "the agent's turn ended", the report is a file.
+    "agy_interactive": False,
     # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
     "accounts": [],
     # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
@@ -278,7 +282,11 @@ def spawn_detached(cmd, log_path, env=None):
     log = open(log_path, "a")
     kw = dict(env=env or dict(os.environ), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     if WIN:
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: the process gets a hidden console of its own, so nothing it
+        # starts (git, hc, agy, a re-executed python) opens a visible console window — DETACHED_PROCESS did.
+        flags = 0x08000000 | 0x00000200
+        if cmd and cmd[0] == sys.executable and "-X" not in cmd:  # main() would re-exec itself with -X utf8
+            cmd = [cmd[0], "-X", "utf8", *cmd[1:]]
         try:
             return subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kw)  # + BREAKAWAY_FROM_JOB
         except OSError:
@@ -340,6 +348,7 @@ def send_to_pane(pane, text):
 # ("hx · <repo>") and every terminal (leader, one per running task) is a tab in it. hc terminal addresses
 # ("t7") play the role herdr pane ids play in the session file. Both backends stay available (config "mux").
 
+NO_WINDOW = 0x08000000 if WIN else 0  # CREATE_NO_WINDOW: don't flash a console for hc / herdr-app calls
 HC_ADDR = re.compile(r"^(?:[\w.-]+/)?t\d+[a-z]*$")
 
 
@@ -371,7 +380,7 @@ def _tool_json(binary, args, timeout):
         return None, "not installed"
     try:
         r = subprocess.run([binary, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           stdin=subprocess.DEVNULL, timeout=timeout)
+                           stdin=subprocess.DEVNULL, timeout=timeout, creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, str(e)
     try:
@@ -400,7 +409,7 @@ def hc_text(*args, timeout=60):
         return ""
     try:
         r = subprocess.run([b, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           stdin=subprocess.DEVNULL, timeout=timeout)
+                           stdin=subprocess.DEVNULL, timeout=timeout, creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return r.stdout
@@ -1495,6 +1504,10 @@ def duration_sec(s):
 
 
 def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
+    if agy_interactive(cfg, repo, model):
+        res = run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path)
+        if res is not None:
+            return res
     cmd = agent_cmd(cfg, model, prompt, wt)
     env = account_env(cfg, account)
     limit = duration_sec(cfg["task_timeout"]) + 120  # agy enforces its own; this covers the other CLIs
@@ -1543,6 +1556,123 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
             raise
         log.write(f"\n===== exit {rc} after {int(now() - start)}s =====\n")
     return rc, "".join(out_lines), now() - start, cancelled["v"]
+
+
+def agy_interactive(cfg, repo, model):
+    """True if this run should use an interactive agy in a child hc terminal (see run_agent_interactive)."""
+    if parse_model(model)[0] != "antigravity":
+        return False
+    on = read_json(repo.settings_path, {}).get("agy_interactive", cfg.get("agy_interactive"))
+    if not on or str(on).lower() in ("0", "false", "no", "off"):
+        return False
+    return bool(os.environ.get("HC_TERMINAL_ID") and read_json(repo.session, {}).get("mux") == "hc" and hc_bin())
+
+
+def _launcher_script(env, wt, agy, argv, path):
+    """A shell script that sets the account's environment and runs agy → argv to start it with `hc run`.
+    (hc starts programs in the core's environment, so the per-account HOME etc. travel in the script.)"""
+    keys = {k: v for k, v in env.items() if re.fullmatch(r"\w+", k) and (os.environ.get(k) != v or k.lower() == "path")}
+    if WIN:
+        q = lambda x: "'" + str(x).replace("'", "''") + "'"
+        lines = [f"$env:{k} = {q(v)}" for k, v in keys.items()]
+        lines += [f"Set-Location -LiteralPath {q(wt)}", "& " + " ".join([q(agy)] + [q(a) for a in argv]),
+                  "exit $LASTEXITCODE"]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")  # BOM: Windows PowerShell reads UTF-8 with it
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)]
+    lines = [f"export {k}={shlex.quote(v)}" for k, v in keys.items()]
+    lines += [f"cd {shlex.quote(str(wt))}", "exec " + " ".join(shlex.quote(x) for x in [agy] + argv)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return ["sh", str(path)]
+
+
+def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
+    """Run an Antigravity worker as an interactive `agy` in a child terminal of this task's terminal.
+    The herdr app recognises interactive agy (not `agy -p`) as an agent, so it is listed as a sub-agent of the
+    task tab. Done = the agent's turn ends; its report is read from a file it is told to write (else the screen).
+    Returns None if the terminal can't be started (the caller then falls back to `agy -p`)."""
+    tid = t["id"]
+    _, m = parse_model(model)
+    report = repo.dir / "reports" / f"{tid}-a{attempt_no}.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.unlink(missing_ok=True)
+    full = (prompt + f"\n\nWhen you are completely done, write your final report (in the format asked above) to "
+            f"this file: {report}\nThen stop and wait. Do not ask questions; nobody will answer.")
+    argv = (["--model", m] if m not in ("", "default") else []) + ["--dangerously-skip-permissions",
+            "--add-dir", str(wt), "-i", full]
+    script = repo.dir / "agent" / f"{tid}-a{attempt_no}"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    launcher = _launcher_script(account_env(cfg, account), wt, agent_bin(cfg, "antigravity"), argv,
+                                script.with_suffix(".ps1" if WIN else ".sh"))
+    res, err = hc("run", "--bg", "--no-notify", "--name", hc_name(repo, f"{tid.lower()}-agy"), "--cwd", str(wt),
+                  "--label", f"hx.repo={hc_rid(repo)}", "--label", "hx.role=agent", "--label", f"hx.task={tid}", *launcher)
+    addr = (res or {}).get("address")
+    if not addr:
+        print(f"[{ts()}] could not start an agy terminal ({err[:160]}) — using `agy -p`")
+        return None
+    limit = duration_sec(cfg["task_timeout"]) + 120
+    start, seen_working, done_at, blocked_at = now(), False, None, None
+    status, cancelled, timed_out, rc, why = None, False, False, 0, ""
+    with open(log_path, "a") as log:
+        log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
+        print(f"▶ interactive agy in terminal {addr} (a sub-agent of this tab); report → {report.name}")
+        while True:
+            time.sleep(2)
+            if read_json(repo.tpath(tid), {}).get("status") == "cancelled":
+                cancelled = True
+                break
+            if now() - start > limit:
+                timed_out = True
+                log.write(f"\n===== hx: timeout after {cfg['task_timeout']} =====\n")
+                break
+            info = next((x for x in hc_terminals() if x.get("address") == addr), None)
+            if not info or info.get("state") != "live":
+                full_info = hc_term(addr) or {}
+                rc = full_info.get("exit_code") or 1
+                why = "agy exited before finishing"
+                break
+            status = info.get("status")
+            if status == "working":
+                seen_working, done_at, blocked_at = True, None, None
+            elif status == "done" and (seen_working or info.get("turn", 0) >= 1):
+                done_at = done_at or now()
+                if now() - done_at >= (3 if report.exists() else 8):
+                    break
+            elif status == "blocked":
+                blocked_at = blocked_at or now()
+                if now() - blocked_at > 120:
+                    rc, why = 1, "agy is waiting at a dialog (see its terminal)"
+                    break
+            elif status == "error":
+                rc, why = 1, "agy reported an error"
+                break
+        screen = hc_text("read", "--lines", "300", addr)
+        if report.exists():
+            out = report.read_text(encoding="utf-8", errors="replace")
+        else:
+            out = screen
+        # end agy: ctrl+c twice, then make sure the terminal is gone (its record too)
+        hc("keys", addr, "ctrl+c")
+        time.sleep(1)
+        hc("keys", addr, "ctrl+c")
+        for _ in range(10):
+            time.sleep(1)
+            cur = hc_term(addr) or {}
+            if cur.get("state") != "live":
+                break
+        hc_kill(addr)
+        if why:
+            out = f"{why}\n\n{screen}"
+            sys.stdout.write(out[-3000:] + "\n")
+        elif not cancelled and not timed_out and not report.exists():
+            tail = screen[-4000:].lower()
+            pats = cfg.get("quota_patterns", []) + cfg.get("account_error_patterns", []) + AGENT_AUTH_ERRORS
+            if any(p.lower() in tail for p in pats):
+                rc = 1  # classify_error maps the screen text to quota / account
+        if timed_out or cancelled:
+            rc = rc or 1
+        sys.stdout.write(out[-3000:] + "\n")
+        log.write(out + f"\n===== exit {rc} after {int(now() - start)}s =====\n")
+    return rc, out, now() - start, cancelled
 
 
 def classify_error(cfg, rc, out):

@@ -213,6 +213,9 @@ Space  hx · <repo>
 - 패널 안 명령은 hc 코어의 환경에서 돌기 때문에 PATH에 의존하지 않고 이 `hx.py`를 파이썬으로 직접 실행한다 (Windows).
 - 앱에는 알림 API가 없어서 OS 알림 대신 리더에게 메시지만 전달한다. 같은 폴더 이름의 저장소가 둘이면 터미널 이름에 짧은 해시가 붙는다.
 - 앱 창이 닫혀 있으면 `hx up --mux hc`는 안내를 내고 멈춘다. 먼저 `herdr-app`을 연다.
+- **Antigravity 워커를 Agents 목록에 띄우기 (실험)**: 앱은 agy가 대화형일 때만 에이전트로 인식하고 `agy -p`는 인식하지 못한다. `"agy_interactive": true`(config 또는 `<repo>/.hx/settings.json`)로 켜면 `hc` 백엔드에서 Antigravity 워커를 대화형 agy로 태스크 터미널의 하위 터미널에 띄워서, 앱이 그 태스크 탭의 서브에이전트(Antigravity)로 보여 준다.
+  - 완료는 에이전트의 턴이 끝난 것으로 판단하고(상태 `done`), 보고서는 에이전트가 쓰는 `.hx/reports/T-xxx-aN.md`에서 읽는다 (없으면 화면 텍스트). 끝나면 Ctrl+C 두 번으로 agy를 종료한다. 계정별 환경변수는 `.hx/agent/`의 실행 스크립트로 전달된다.
+  - 쿼터·계정 오류는 `agy -p`의 `AGY_ERROR`가 없어서 화면 텍스트(`quota_patterns` 등)로 추정한다. 터미널을 못 띄우면 자동으로 `agy -p`로 돌아간다. Claude 워커(`claude -p`)는 아직 해당 없음.
 - 메시지에 붙는 `<hc from=…>` 태그가 거슬리면 `~/.config/herdr-core/config.toml`에 `notes = false`.
 
 ## 13. Claude Code 스킬 (`hx-team`)
