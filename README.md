@@ -118,10 +118,12 @@ hx sync                            # PR 머지 여부 바로 확인
 
 | 난이도 | 기본 순서 |
 |---|---|
-| hard | Gemini 4 Neon (열리면) → Gemini 4 Argon (열리면) → Claude Opus 4.6 → Claude Sonnet 4.6 → Gemini 4 Hydrogen XHigh |
-| normal | Gemini 4 Hydrogen High → Gemini 3.8 Flash High → Claude Sonnet 4.6 |
+| hard | Gemini 4 Argon High → Gemini 4 Neon High → Claude Opus 5.5 High → Claude Opus 4.6 → Claude Sonnet 5.5 High → Claude Sonnet 4.6 → Gemini 4 Hydrogen XHigh |
+| normal | Gemini 4 Hydrogen High → Gemini 3.8 Flash High → Claude Sonnet 5.5 Medium → Claude Sonnet 4.6 |
 | easy | Gemini 4 Hydrogen Low → Gemini 3.8 Flash Low |
 
+- 계정마다 쓸 수 있는 모델이 다르다 (유료 플랜은 Gemini 4 Argon/Neon/Carbon, Claude 5.5가 더 열린다). hx는 계정별 목록을 기억해서
+  그 모델이 있는 계정에만 보낸다. `hx models`에 어느 계정에 있는지 `(acc3)`처럼 표시된다.
 - 모두 막히면 비상용 `fallback_models`(Sonnet → Flash High → GPT-OSS). GPT-OSS는 마지막에만.
 - 모델 이름: 그냥 쓰면 Antigravity 모델, 다른 에이전트는 `에이전트:모델` — `claude:opus`, `claude:sonnet`, `codex:default`,
   `opencode:anthropic/claude-sonnet-4-6`, `pi:default` (`default` = 그 CLI의 기본 모델). Claude Code 계정의 `opus`/`sonnet`은 항상 최신 모델로 연결된다.
