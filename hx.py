@@ -62,6 +62,14 @@ DEFAULT_CONFIG = {
     "machine": "",
     # herdr session hx uses ("" = the default session that a plain `herdr` attaches to)
     "herdr_session": "",
+    # terminal backend hx opens its workspace in:
+    #   "herdr" — the herdr TUI server (`herdr`)
+    #   "hc"    — the herdr desktop app (herdr-core `hc` + `herdr-app`): leader and task workers show up as tabs
+    #             of a space "hx · <repo>" in the app
+    #   "auto"  — keep the backend a repo's live session already uses; otherwise hc when the app is running,
+    #             else herdr.  (`hx up --mux hc|herdr` overrides it for one start)
+    # Optional "hc_path" / "herdr_app_path" point at the binaries when they are not on PATH.
+    "mux": "auto",
     # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
     "accounts": [],
     # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
@@ -301,11 +309,15 @@ def ensure_herdr_server():
 
 
 def pane_run(pane, command):
+    if is_hc(pane):
+        return ({}, "") if hc_send(pane, command) else (None, "hc send failed")
     return herdr("pane", "run", pane, command)
 
 
 def pane_procs(pane):
     """Command lines of the pane's foreground processes ('' if none / unknown)."""
+    if is_hc(pane):
+        return hc_procs(pane)
     res, _ = herdr("pane", "process-info", "--pane", pane)
     procs = ((res or {}).get("process_info") or {}).get("foreground_processes") or []
     return "\n".join(p.get("cmdline", "") for p in procs)
@@ -314,9 +326,258 @@ def pane_procs(pane):
 def send_to_pane(pane, text):
     """Submit one message to the agent in a pane. False if no agent is up there or it sits at a dialog."""
     # only through a recognised agent: text typed into a bare shell (leader not started yet / exited) is lost
+    if is_hc(pane):  # hc send would happily type into a shell, so check for Claude (and no open dialog) first
+        t = hc_live().get(pane) or {}
+        return str(t.get("agent", "")).startswith("claude") and t.get("status") != "blocked" and hc_send(pane, text)
     res, _ = herdr("agent", "prompt", pane, text)
     return res is not None
 
+
+
+# ───────────────────────── herdr app (herdr-core `hc` + `herdr-app`) ─────────────────────────
+# The desktop app keeps terminals in herdr-core (`hc`) and shows them through `herdr-app`. A terminal started
+# with the label `herdr.space=<space id>` appears as a tab of that space, so hx opens one space per repo
+# ("hx · <repo>") and every terminal (leader, one per running task) is a tab in it. hc terminal addresses
+# ("t7") play the role herdr pane ids play in the session file. Both backends stay available (config "mux").
+
+HC_ADDR = re.compile(r"^(?:[\w.-]+/)?t\d+[a-z]*$")
+
+
+def is_hc(pane):
+    return bool(pane) and bool(HC_ADDR.match(str(pane)))
+
+
+def _tool_path(name, subdir):
+    found = shutil.which(name)
+    if found:
+        return found
+    if WIN:
+        p = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / subdir / f"{name}.exe"
+        if p.exists():
+            return str(p)
+    return None
+
+
+def hc_bin():
+    return load_config().get("hc_path") or _tool_path("hc", "herdr-core")
+
+
+def app_bin():
+    return load_config().get("herdr_app_path") or _tool_path("herdr-app", "herdr-app")
+
+
+def _tool_json(binary, args, timeout):
+    if not binary:
+        return None, "not installed"
+    try:
+        r = subprocess.run([binary, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    try:
+        out = json.loads(r.stdout) if r.stdout.strip() else {}
+    except ValueError:
+        out = {"text": r.stdout}
+    if r.returncode != 0 or (isinstance(out, dict) and out.get("error")):
+        err = out.get("error") if isinstance(out, dict) else ""
+        return None, str(err or r.stderr or r.stdout).strip()
+    return out, ""
+
+
+def hc(*args, timeout=60):
+    """Run an hc command → (parsed JSON or None, error text)."""
+    return _tool_json(hc_bin(), args, timeout)
+
+
+def app(*args, timeout=60):
+    """Run a herdr-app command → (parsed JSON or None, error text)."""
+    return _tool_json(app_bin(), args, timeout)
+
+
+def hc_text(*args, timeout=60):
+    b = hc_bin()
+    if not b:
+        return ""
+    try:
+        r = subprocess.run([b, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout
+
+
+def hc_up():
+    return hc("ls")[0] is not None
+
+
+def app_up():
+    return app("status")[0] is not None
+
+
+def hc_available():
+    """hc + the app window are both there (the app is what shows hc terminals)."""
+    return bool(hc_bin() and app_bin()) and hc_up() and app_up()
+
+
+def ensure_hc():
+    """Make sure the core and the app window are up; returns True if hx had to start the core."""
+    if not hc_bin() or not app_bin():
+        die("herdr desktop app not found (hc / herdr-app) — install it from https://herdr.dev, "
+            "or set \"mux\": \"herdr\" in ~/.hx/config.json")
+    started = False
+    if not hc_up():
+        hc("server", "start", timeout=30)
+        started = True
+        for _ in range(25):
+            time.sleep(0.2)
+            if hc_up():
+                break
+    if not hc_up():
+        die("could not reach herdr-core (hc server start failed)")
+    if not app_up():
+        die("the herdr app window is not open — start herdr-app first (hx shows the leader and workers there)")
+    return started
+
+
+def hc_terminals():
+    res, _ = hc("ls")
+    return (res or {}).get("terminals", []) if isinstance(res, dict) else []
+
+
+def hc_live():
+    """{address: terminal} of the live hc terminals."""
+    return {t["address"]: t for t in hc_terminals() if t.get("state") == "live"}
+
+
+def hc_term(addr):
+    res, _ = hc("get", addr)
+    return res if isinstance(res, dict) and res.get("address") else None
+
+
+def hc_procs(addr):
+    t = hc_term(addr)
+    fg = (t or {}).get("foreground") or {}
+    return " ".join(fg.get("argv") or [])
+
+
+def hc_is_claude(addr):
+    t = hc_live().get(addr) or {}
+    return str(t.get("agent", "")).startswith("claude")
+
+
+def hc_send(addr, text):
+    res, _ = hc("send", addr, text)
+    return res is not None
+
+
+def hc_rid(repo):
+    import hashlib
+    return hashlib.md5(str(repo.root).lower().encode()).hexdigest()[:8]
+
+
+def hc_name(repo, suffix):
+    """Terminal name (unique among live terminals, a-z 0-9 - _, ≤32): <repo>-leader, <repo>-t-003."""
+    slug = re.sub(r"[^a-z0-9_-]+", "-", repo.root.name.lower()).strip("-")[:18] or "repo"
+    name = f"{slug}-{suffix}"
+    t = hc_term(name)
+    if t and t.get("state") == "live" and (t.get("labels") or {}).get("hx.repo") != hc_rid(repo):
+        name = f"{slug}-{hc_rid(repo)[:4]}-{suffix}"  # another repo with the same folder name is using it
+    return name[:32]
+
+
+def app_spaces():
+    res, _ = app("ls")
+    return (res or {}).get("spaces", []) if isinstance(res, dict) else []
+
+
+def app_find_tab(term):
+    """(space, tab) that currently shows the hc terminal."""
+    for s in app_spaces():
+        for t in s.get("tabs", []):
+            if any(x.get("terminal") == term for x in t.get("terminals", [])):
+                return s, t
+    return None, None
+
+
+def hc_rename_tab(term, name):
+    for _ in range(15):  # the tab shows up a moment after the terminal starts
+        _, tab = app_find_tab(term)
+        if tab:
+            app("do", "tab.rename", "--id", tab["id"], "--name", name)
+            return tab["id"]
+        time.sleep(0.2)
+    return None
+
+
+def hc_spawn(repo, space, suffix, cwd, role, task=None):
+    """Start a shell terminal as a tab of `space`. It has no parent and outlives whoever called hx."""
+    args = ["run", "--bg", "--no-parent", "--outlive-parent", "--no-notify", "--name", hc_name(repo, suffix),
+            "--cwd", str(cwd), "--label", f"herdr.space={space}", "--label", f"hx.repo={hc_rid(repo)}",
+            "--label", f"hx.role={role}"]
+    if task:
+        args += ["--label", f"hx.task={task}"]
+    res, err = hc(*args)
+    if not res or not res.get("address"):
+        return None, err
+    return res["address"], ""
+
+
+def hc_kill(addr):
+    """End a terminal and forget its record (its tab closes with it)."""
+    hc("kill", addr)
+    hc("rm", addr)
+
+
+def hc_find_leader(repo):
+    """The live leader terminal of this repo, if any."""
+    for t in hc_terminals():
+        if t.get("state") == "live" and t.get("name", "").endswith("leader"):
+            full = hc_term(t["address"]) or {}
+            lab = full.get("labels") or {}
+            if lab.get("hx.repo") == hc_rid(repo) and lab.get("hx.role") == "leader":
+                return t["address"]
+    return None
+
+
+def hc_find_workspaces(repo):
+    """Same shape as find_hx_workspaces: spaces named `hx · <repo>` that still hold this repo's leader."""
+    leader = hc_find_leader(repo)
+    found = []
+    for s in app_spaces():
+        if s.get("name") != ws_label(repo):
+            continue
+        panes = {}
+        if leader and any(x.get("terminal") == leader for t in s.get("tabs", []) for x in t.get("terminals", [])):
+            panes["leader"] = leader
+        found.append({"id": s["id"], "panes": panes, "mux": "hc"})
+    return found
+
+
+def hc_new_workspace(repo):
+    """Open the space `hx · <repo>` in the app with the leader terminal as its first tab → (space, leader)."""
+    res, err = app("do", "space.new", "--name", ws_label(repo), "--folder", str(repo.root), "--focus", "true")
+    if not res or not res.get("space"):
+        die(f"could not create the app space: {err}")
+    space, first_tab = res["space"], res.get("tab")
+    leader, err = hc_spawn(repo, space, "leader", repo.root, "leader")
+    if not leader:
+        app("do", "space.close", "--id", space, "--confirmed", "true")
+        die(f"could not start the leader terminal: {err}")
+    hc_rename_tab(leader, "leader")
+    if first_tab:  # the space came with a bare shell tab; the leader replaces it
+        app("do", "tab.close", "--id", first_tab, "--confirmed", "true")
+    return space, leader
+
+
+def hc_close_workspace(repo, sess):
+    """End the leader + task terminals and close the space (records are removed too)."""
+    addrs = [e.get("pane") for e in task_ws_map(repo).values() if is_hc(e.get("pane"))]
+    if is_hc(sess.get("leader_pane")):
+        addrs.append(sess["leader_pane"])
+    if sess.get("workspace"):
+        app("do", "space.close", "--id", sess["workspace"], "--confirmed", "true")
+    for a in addrs:
+        hc_kill(a)
 
 
 # ───────────────────────────── repo / tasks ─────────────────────────────
@@ -1199,9 +1460,10 @@ def ensure_worktree(repo, t, cfg):
 def notify_leader(repo, cfg, msg):
     print(f"{C['m']}» {msg}{C['0']}")
     sess = read_json(repo.session, {})
-    if sess.get("mux") != "herdr":
+    if sess.get("mux") not in ("herdr", "hc"):
         return
-    herdr("notification", "show", "hx", "--body", msg)
+    if sess["mux"] == "herdr":  # the app has no notification API; the leader still gets the message below
+        herdr("notification", "show", "hx", "--body", msg)
     if cfg.get("notify_leader") and sess.get("leader_pane"):
         deliver_leader(repo, f"[hx] {msg}")
 
@@ -1519,6 +1781,11 @@ def live_task_ws(repo, tid, live=None):
     e = task_ws_map(repo).get(tid)
     if not e:
         return None, None
+    if is_hc(e.get("pane")):
+        t = (live if live is not None else hc_live()).get(e["pane"])
+        if t and t.get("state", "live") == "live" and same_path(t.get("cwd"), repo.wt / tid):
+            return e.get("ws") or e["pane"], e["pane"]
+        return None, None
     w = (live if live is not None else herdr_workspaces()).get(e.get("ws"))
     if w and same_path((w.get("worktree") or {}).get("checkout_path"), repo.wt / tid):
         return e["ws"], e.get("pane")
@@ -1526,8 +1793,10 @@ def live_task_ws(repo, tid, live=None):
 
 
 def close_task_ws(repo, tid):
-    ws, _ = live_task_ws(repo, tid)
-    if ws:
+    ws, pane = live_task_ws(repo, tid)
+    if is_hc(pane):
+        hc_kill(pane)
+    elif ws:
         herdr("workspace", "close", ws)
     if tid in task_ws_map(repo):
         task_ws_set(repo, tid, None)
@@ -1596,7 +1865,13 @@ def launch_task(repo, cfg, t, slot, sess, log):
         if ws and re.search(r"hx(\.py)? run ", pane_procs(pane) if pane else ""):
             log(f"{t['id']}: its pane is still busy")
             return
-        if not ws:
+        if not ws and sess.get("mux") == "hc":
+            addr, err = hc_spawn(repo, sess["workspace"], t["id"].lower(), wt, "task", t["id"])
+            if addr:
+                ws, pane = addr, addr
+            else:
+                log(f"{t['id']}: could not open an app terminal ({err[:200]}) — running headless")
+        elif not ws:
             res, err = herdr("worktree", "open", "--workspace", sess["workspace"], "--path", str(wt),
                              "--label", label, "--no-focus")
             if res:
@@ -1604,10 +1879,13 @@ def launch_task(repo, cfg, t, slot, sess, log):
             else:
                 log(f"{t['id']}: herdr worktree open failed ({err[:200]}) — running headless")
     if ws and pane:
-        herdr("workspace", "rename", ws, label)
+        if is_hc(pane):
+            hc_rename_tab(pane, label)
+        else:
+            herdr("workspace", "rename", ws, label)
         task_ws_set(repo, t["id"], {"ws": ws, "pane": pane, "label": label})
-        pane_run(pane, pane_cmd(repo, f"run {t['id']} --slot {slot}"))
-        log(f"{t['id']} → {slot} in herdr {ws} ({label})")
+        pane_run(pane, pane_cmd(repo, f"run {t['id']} --slot {slot}", hc=is_hc(pane)))
+        log(f"{t['id']} → {slot} in {'the app' if is_hc(pane) else 'herdr'} {ws} ({label})")
         return
     spawn_detached([sys.executable, str(Path(__file__).resolve()), "-C", str(repo.root), "run", t["id"], "--slot", slot],
                    repo.logs / f"{t['id']}.out", herdr_env())
@@ -1616,7 +1894,7 @@ def launch_task(repo, cfg, t, slot, sess, log):
 
 def reconcile(repo, slots, log):
     """Close sub-workspaces of finished tasks, re-queue runs that died, keep labels current."""
-    live = herdr_workspaces()
+    live = hc_live() if read_json(repo.session, {}).get("mux") == "hc" else herdr_workspaces()
     m = task_ws_map(repo)
     for t in repo.all():
         tid = t["id"]
@@ -1631,13 +1909,16 @@ def reconcile(repo, slots, log):
             close_task_ws(repo, tid)
             log(f"{tid} {t['status']} → closed its workspace")
             continue
-        ws, _ = live_task_ws(repo, tid, live)
+        ws, pane = live_task_ws(repo, tid, live)
         if not ws:
             task_ws_set(repo, tid, None)
             continue
         want = task_ws_label(t)
         if m[tid].get("label") != want:
-            herdr("workspace", "rename", ws, want)
+            if is_hc(pane):
+                hc_rename_tab(pane, want)
+            else:
+                herdr("workspace", "rename", ws, want)
             task_ws_set(repo, tid, {"label": want})
 
 
@@ -2729,9 +3010,13 @@ def cmd_leader(a):
     replace_process(cmd)
 
 
-def pane_cmd(repo, args):
-    """Shell line that runs `hx <args>` in a pane at the repo root (zsh on macOS, PowerShell on Windows)."""
+def pane_cmd(repo, args, hc=False):
+    """Shell line that runs `hx <args>` in a pane at the repo root (zsh on macOS, PowerShell on Windows).
+    hc terminals get the core's environment, which may lack hx on PATH, so they call this script directly."""
     if WIN:
+        if hc:
+            return (f"Set-Location -LiteralPath '{repo.root}'; "
+                    f"& '{sys.executable}' -X utf8 '{Path(__file__).resolve()}' {args}")
         return f"Set-Location -LiteralPath '{repo.root}'; hx {args}"
     return f"cd {shlex.quote(str(repo.root))} && {shlex.quote(str(Path(__file__).resolve()))} {args}"
 
@@ -2756,7 +3041,7 @@ def find_hx_workspaces(repo):
 def legacy_cmux_close(sess, repo):
     """Sessions written before the move to herdr point at a cmux workspace. Close it only if it is still
     this repo's hx workspace (short cmux refs get reused)."""
-    if sess.get("mux") == "herdr" or not sess.get("workspace"):
+    if sess.get("mux") in ("herdr", "hc") or not sess.get("workspace"):
         return False
     if shutil.which("cmux"):
         env = dict(os.environ, CMUX_QUIET="1")
@@ -2766,14 +3051,37 @@ def legacy_cmux_close(sess, repo):
     return True
 
 
-def attach_hint(cfg):
+def attach_hint(cfg, kind="herdr"):
+    if kind == "hc":
+        print(f"  open the herdr app: space {C['B']}hx · <repo>{C['0']} (leader + one tab per running task)")
+        return
     if os.environ.get("HERDR_ENV") == "1":
         return
     s = os.environ.get("HERDR_SESSION") or cfg.get("herdr_session")
     print(f"  attach: {C['B']}herdr{(' --session ' + s) if s else ''}{C['0']}  (detach with ctrl+b then d)")
 
 
-def reattach(a, cfg, repo, found):
+def choose_mux(cfg, repo, forced=None):
+    """Backend for this start: --mux / config "mux", or (auto) the one the repo's live session uses, else hc if
+    the app is running, else herdr."""
+    want = forced or cfg.get("mux") or "auto"
+    if want in ("herdr", "hc"):
+        return want
+    old = read_json(repo.session, {}).get("mux")
+    if old == "hc" and hc_available():
+        return "hc"
+    if old == "herdr" and herdr_up():
+        return "herdr"
+    return "hc" if hc_available() else "herdr"
+
+
+def leader_running(pane):
+    if is_hc(pane):
+        return hc_is_claude(pane)
+    return bool(re.search(r"(^|/)claude\b", pane_procs(pane), re.M))
+
+
+def reattach(a, cfg, repo, found, kind="herdr"):
     """Reuse the existing hx workspace (herdr keeps it while its server runs): restart only what is missing."""
     sess = read_json(repo.session, {})
     ws = next((w for w in found if w["id"] == sess.get("workspace")), found[0])
@@ -2781,16 +3089,23 @@ def reattach(a, cfg, repo, found):
         others = ", ".join(w["id"] for w in found if w is not ws)
         print(f"{C['y']}warning: more than one '{ws_label(repo)}' workspace ({others} too) — using {ws['id']}; "
               f"close the others{C['0']}")
-    new = {"mux": "herdr", "workspace": ws["id"], "leader_pane": None, "repo": str(repo.root),
+    new = {"mux": kind, "workspace": ws["id"], "leader_pane": None, "repo": str(repo.root),
            "slots": a.workers or sess.get("slots") or cfg["workers"]}
     actions = []
+    if kind == "hc" and "leader" not in ws["panes"] and not a.no_leader:
+        # the leader terminal is gone (its tab closed) but the space survives: open a new one
+        addr, err = hc_spawn(repo, ws["id"], "leader", repo.root, "leader")
+        if addr:
+            hc_rename_tab(addr, "leader")
+            ws["panes"]["leader"] = addr
+        else:
+            actions.append(f"leader: could not start a terminal ({err[:120]})")
     for title, pane in sorted(ws["panes"].items()):
-        procs = pane_procs(pane)
         if title == "leader":
             new["leader_pane"] = pane
             if a.no_leader:
                 actions.append("leader: skipped (--no-leader)")
-            elif re.search(r"(^|/)claude\b", procs, re.M):
+            elif leader_running(pane):
                 if a.goal:
                     deliver_leader(repo, a.goal)
                     actions.append("leader: sent new goal")
@@ -2799,10 +3114,10 @@ def reattach(a, cfg, repo, found):
             else:
                 if a.goal:
                     (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
-                    pane_run(pane, pane_cmd(repo, "leader --goal-file .hx/goal.txt"))
+                    pane_run(pane, pane_cmd(repo, "leader --goal-file .hx/goal.txt", hc=is_hc(pane)))
                     actions.append("leader: restarted with goal")
                 else:
-                    pane_run(pane, pane_cmd(repo, "leader --continue-last"))
+                    pane_run(pane, pane_cmd(repo, "leader --continue-last", hc=is_hc(pane)))
                     actions.append("leader: restarted (resumes its own conversation)")
         elif re.fullmatch(r"w\d+", title):
             # worker panes from before tasks moved into sub-workspaces: they would compete with the dispatcher
@@ -2810,17 +3125,19 @@ def reattach(a, cfg, repo, found):
             actions.append(f"{title}: closed old worker pane (tasks now open as sub-workspaces)")
     write_json(repo.session, new)
     actions.append("dispatcher: " + ("started" if start_dispatcher(repo) else "running"))
-    print(f"{C['g']}hx up{C['0']}: reusing herdr workspace {ws['id']} ({ws_label(repo)}) · {new['slots']} worker slots")
+    print(f"{C['g']}hx up{C['0']}: reusing {'app space' if kind == 'hc' else 'herdr workspace'} {ws['id']} "
+          f"({ws_label(repo)}) · {new['slots']} worker slots")
     for x in actions:
         print(f"  {x}")
-    attach_hint(cfg)
+    attach_hint(cfg, kind)
 
 
 def cmd_up(a):
     cfg = load_config()
     ensure_global()
     repo = find_repo(a.repo)
-    started = ensure_herdr_server()
+    kind = choose_mux(cfg, repo, getattr(a, "mux", None))
+    started = ensure_hc() if kind == "hc" else ensure_herdr_server()
     authed = [n for n in cfg["accounts"] if (acc_dir(n) / "authed").exists()]
     if not authed:
         print(f"{C['y']}warning: no signed-in worker account — run `hx auth add`{C['0']}")
@@ -2834,15 +3151,21 @@ def cmd_up(a):
     if old and legacy_cmux_close(old, repo):
         repo.session.unlink()
     n = a.workers or cfg["workers"]
-    found = find_hx_workspaces(repo)
+    if old.get("mux") in ("herdr", "hc") and old["mux"] != kind:
+        print(f"{C['y']}note: this repo's previous session used {old['mux']}; it stays open there "
+              f"(`hx --mux` / config \"mux\" decide where new ones go){C['0']}")
+    found = hc_find_workspaces(repo) if kind == "hc" else find_hx_workspaces(repo)
     if found and not a.force:
-        return reattach(a, cfg, repo, found)
-    res, err = herdr("workspace", "create", "--cwd", str(repo.root), "--label", ws_label(repo), "--focus")
-    if not res:
-        die(f"could not create herdr workspace: {err}")
-    ws, leader = res["workspace"]["workspace_id"], res["root_pane"]["pane_id"]
-    herdr("pane", "rename", leader, "leader")
-    sess = {"mux": "herdr", "workspace": ws, "leader_pane": leader, "repo": str(repo.root), "slots": n}
+        return reattach(a, cfg, repo, found, kind)
+    if kind == "hc":
+        ws, leader = hc_new_workspace(repo)
+    else:
+        res, err = herdr("workspace", "create", "--cwd", str(repo.root), "--label", ws_label(repo), "--focus")
+        if not res:
+            die(f"could not create herdr workspace: {err}")
+        ws, leader = res["workspace"]["workspace_id"], res["root_pane"]["pane_id"]
+        herdr("pane", "rename", leader, "leader")
+    sess = {"mux": kind, "workspace": ws, "leader_pane": leader, "repo": str(repo.root), "slots": n}
     write_json(repo.session, sess)  # before the leader starts, so early notifications find it
     if not a.no_leader:
         # with a goal: new leader conversation; without: resume the leader's own conversation if there is one
@@ -2851,18 +3174,19 @@ def cmd_up(a):
             # long/non-ASCII goals go through a file instead of the command line
             (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
             goal = " --goal-file .hx/goal.txt"
-        pane_run(leader, pane_cmd(repo, f"leader{goal}"))
+        pane_run(leader, pane_cmd(repo, f"leader{goal}", hc=is_hc(leader)))
     # task workspaces of an earlier session point at workspaces that are gone
     if task_ws_path(repo).exists():
         task_ws_path(repo).unlink()
     stop_dispatcher(repo)
     time.sleep(0.5)
     start_dispatcher(repo)
-    print(f"{C['g']}hx up{C['0']}: herdr workspace {ws} ({ws_label(repo)}) · leader + {n} worker slots · repo {repo.root}")
-    print("  tasks open as sub-workspaces under the leader while they run")
+    print(f"{C['g']}hx up{C['0']}: {'app space' if kind == 'hc' else 'herdr workspace'} {ws} ({ws_label(repo)}) "
+          f"· leader + {n} worker slots · repo {repo.root}")
+    print("  tasks open as " + ("tabs of this space" if kind == "hc" else "sub-workspaces under the leader") + " while they run")
     if started:
-        print("  started a herdr server in the background")
-    attach_hint(cfg)
+        print("  started " + ("herdr-core" if kind == "hc" else "a herdr server") + " in the background")
+    attach_hint(cfg, kind)
 
 
 def cmd_down(a):
@@ -2874,7 +3198,9 @@ def cmd_down(a):
             print("dispatcher stopped")
             return
         die("no session")
-    if not legacy_cmux_close(sess, repo):
+    if sess.get("mux") == "hc":
+        hc_close_workspace(repo, sess)
+    elif not legacy_cmux_close(sess, repo):
         # --group: the task sub-workspaces close with it; their runs go back to the queue
         herdr("workspace", "close", sess["workspace"], "--group")
     repo.session.unlink()
@@ -2899,6 +3225,9 @@ def cmd_peek(a):
             die(f"{norm_tid(name)} has no open workspace — see `hx log {norm_tid(name)}`")
     if not p:
         die(f"unknown pane {a.name}")
+    if is_hc(p):
+        print(hc_text("read", "--lines", str(a.lines), p))
+        return
     r = herdr_run("pane", "read", p, "--source", "recent-unwrapped", "--lines", str(a.lines))
     print(r.stdout if r else "")
 
@@ -3037,6 +3366,7 @@ def main():
     p.add_argument("--workers", type=int, help="worker slots (parallel tasks) for this session")
     p.add_argument("--no-leader", action="store_true")
     p.add_argument("--force", action="store_true", help="always open a new workspace")
+    p.add_argument("--mux", choices=["herdr", "hc"], help="terminal backend for this start (default: config \"mux\")")
     add("down", cmd_down, "close the leader + task workspaces, stop the dispatcher")
     p = add("peek", cmd_peek, "print a screen: leader | T-005 | w1 (its current task)")
     p.add_argument("name")

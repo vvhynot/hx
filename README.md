@@ -189,7 +189,33 @@ hx machines --push                   # git 없이 코드를 복사하고 싶을 
 - 각 컴퓨터는 자기 계정 로그인, 설정, 사용량 기록을 따로 가진다. 저장소는 양쪽에 각각 클론돼 있어야 한다.
 - macOS의 herdr 서버는 Mac에서 직접 켜 두는 게 좋다. SSH로 켜면 키체인에 저장된 로그인이 그 서버의 워커에서 안 될 수 있다.
 
-## 12. Claude Code 스킬 (`hx-team`)
+## 12. herdr 데스크톱 앱 백엔드 (`hc`)
+herdr 데스크톱 앱(herdr-app + herdr-core의 `hc`)을 쓰면 리더와 워커가 앱 사이드바에 바로 뜬다. 독립 실행형 herdr CLI(TUI)와는 서버가 달라서 `hx`가 어느 쪽에 띄울지 고른다.
+```jsonc
+// ~/.hx/config.json
+"mux": "auto"     // auto(기본) | hc | herdr
+```
+- `auto`: 이 저장소의 살아 있는 세션이 쓰던 백엔드를 그대로 쓰고, 없으면 앱이 떠 있을 때 `hc`, 아니면 `herdr`.
+- 한 번만 바꾸려면 `hx up --mux hc|herdr "목표"`. 이미 열린 세션은 그대로 남는다 (옮기려면 `hx down` 후 다시 `hx up`).
+- `hc`·`herdr-app`이 PATH에 없으면 `"hc_path"`, `"herdr_app_path"`로 지정한다 (Windows는 `%LOCALAPPDATA%\Programs\herdr-core`/`herdr-app`을 자동으로 찾는다).
+
+앱에서 보이는 모습
+```
+Space  hx · <repo>
+  ├ 탭 leader                      ← 터미널 이름 <repo>-leader (Claude Code)
+  ├ 탭 T-005 · w1 · hydrogen-low   ← 태스크마다 탭, 터미널 이름 <repo>-t-005 (워크트리에서 실행)
+  └ 탭 T-004 · review
+```
+- 리더와 태스크 터미널은 `hc run --no-parent --outlive-parent`로 띄워서, `hx`를 실행한 터미널이 닫혀도 계속 돈다. 탭에서 직접 입력해도 된다.
+- 태스크가 머지/취소되면 그 탭이 닫히고, `hx down`은 Space와 터미널(기록 포함)을 정리한다.
+- `.hx/session.json`은 `"mux": "hc"`, `workspace`=Space id, `leader_pane`=hc 터미널 주소(`t7`)를 저장한다.
+- `hx peek`는 `hc read`로, 리더에게 가는 `[hx]` 메시지는 `hc send`로 보낸다 (Claude가 떠 있고 확인 창이 없을 때만 전달하고, 아니면 큐에 쌓아 둔다).
+- 패널 안 명령은 hc 코어의 환경에서 돌기 때문에 PATH에 의존하지 않고 이 `hx.py`를 파이썬으로 직접 실행한다 (Windows).
+- 앱에는 알림 API가 없어서 OS 알림 대신 리더에게 메시지만 전달한다. 같은 폴더 이름의 저장소가 둘이면 터미널 이름에 짧은 해시가 붙는다.
+- 앱 창이 닫혀 있으면 `hx up --mux hc`는 안내를 내고 멈춘다. 먼저 `herdr-app`을 연다.
+- 메시지에 붙는 `<hc from=…>` 태그가 거슬리면 `~/.config/herdr-core/config.toml`에 `notes = false`.
+
+## 13. Claude Code 스킬 (`hx-team`)
 Claude Code가 이 팀을 `hx` CLI로 조종하게 하는 스킬이 [`skills/hx-team/`](skills/hx-team/SKILL.md)에 있다 (상태 확인, 태스크 만들기, 리뷰·승인·반려, 계정 점검).
 `hx up`·`hx approve`처럼 할당량을 쓰거나 PR/머지가 일어나는 일은 사용자에게 먼저 확인하고, 모드는 바꾸지 않는다.
 ```bash

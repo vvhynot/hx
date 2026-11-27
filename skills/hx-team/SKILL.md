@@ -35,6 +35,8 @@ hx up "goal"                    # new leader conversation + dispatcher; no goal 
 hx up --workers 2 "goal"        # slots for this session only (--no-leader: dispatcher only, --force: new workspace)
 hx down                         # closes workspaces; running tasks return to the queue
 ```
+Backend: config `mux` = `auto`/`hc`/`herdr` (`hx up --mux hc|herdr` for one start). `hc` shows the leader and each task as tabs of the space `hx · <repo>` in the herdr desktop app (the app window must be open); `herdr` uses the herdr TUI server. `hx peek` and `hx status` work the same on both.
+
 `hx up` hands the goal to the leader, which plans epics/tasks and drives the loop itself. If the leader is running, prefer giving it direction rather than filing tasks behind its back.
 
 ## Watch progress (read-only, safe anytime)

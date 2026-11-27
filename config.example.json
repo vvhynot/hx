@@ -28,6 +28,7 @@
   "push_remote": "origin",
   "pr_sync_sec": 300,
   "prevent_sleep": true,
+  "mux": "auto",
   "herdr_session": "",
   "machines": {
     "mac": {
