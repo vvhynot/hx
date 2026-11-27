@@ -8,7 +8,7 @@
 필요한 것: Python 3.9+, git, [herdr](https://herdr.dev), [Claude Code](https://claude.ai/code)(리더), `gh`(팀 모드), 워커로 쓸 에이전트 CLI.
 
 ```bash
-git clone https://github.com/<you>/hx ~/Developer/hx
+git clone https://github.com/vvhynot/hx ~/Developer/hx   # private 저장소 — gh auth login 먼저
 ~/Developer/hx/install.sh          # ~/.local/bin/hx 링크 + ~/.hx 준비 (Windows: install.ps1)
 brew install herdr gh              # macOS
 gh auth login
