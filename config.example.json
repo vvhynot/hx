@@ -12,9 +12,9 @@
       "gemini-4-hydrogen-xhigh"
     ],
     "normal": [
-      "gemini-4-hydrogen-high",
-      "claude:sonnet",
-      "claude-sonnet-5-5-medium"
+      "claude-sonnet-5-5-medium",
+      "claude:sonnet@medium",
+      "gemini-4-hydrogen-high"
     ],
     "easy": [
       "gemini-4-hydrogen-low",

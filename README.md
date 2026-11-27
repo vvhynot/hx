@@ -119,7 +119,7 @@ hx sync                            # PR 머지 여부 바로 확인
 | 난이도 | 기본 순서 | 이유 |
 |---|---|---|
 | hard | Claude Opus 5.5 High → Gemini 4 Carbon High → Claude Opus 5.5 (Claude 구독) → Gemini 4 Neon High → Hydrogen XHigh | 코딩 최상위 두 모델(Opus 5.5 ≈ Carbon)을 서로 다른 할당량(Antigravity Claude / Antigravity Gemini / Claude 구독)으로 번갈아 둬서 어려운 작업이 오래 이어지게 |
-| normal | Gemini 4 Hydrogen High → Claude Sonnet 5.5 (Claude 구독) → Claude Sonnet 5.5 Medium | 빠르고 싼 Hydrogen을 Plus 계정에서 먼저, 막히면 Sonnet |
+| normal | Claude Sonnet 5.5 Medium (Antigravity Pro) → Claude Sonnet 5.5 Medium (Claude 구독, `claude:sonnet@medium`) → Gemini 4 Hydrogen High | 범위가 정해진 구현은 Sonnet 5.5가 맡고, 두 Claude 할당량이 다 떨어지면 Hydrogen |
 | easy | Gemini 4 Hydrogen Low → Claude Haiku 5.5 (Claude 구독) | 짧고 기계적인 작업 |
 
 ### 플랜 (계정마다 쓸 수 있는 모델)
@@ -138,7 +138,7 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Hydrogen�
 - 모두 막히면 비상용 `fallback_models`(Claude 구독의 Sonnet).
 - Claude Pro 구독에는 Fable이 포함되지 않는다 (추가 크레딧 필요). Fable을 쓸 수 있는 계정이면 hard 맨 앞에 `claude:fable`을 넣으면 된다.
 - 모델 이름: 그냥 쓰면 Antigravity 모델, 다른 에이전트는 `에이전트:모델` — `claude:opus`, `claude:sonnet`, `codex:default`,
-  `opencode:anthropic/claude-sonnet-4-6`, `pi:default` (`default` = 그 CLI의 기본 모델). Claude Code 계정의 `opus`/`sonnet`은 항상 최신 모델로 연결된다.
+  `opencode:anthropic/claude-sonnet-4-6`, `pi:default` (`default` = 그 CLI의 기본 모델). Claude Code는 `claude:sonnet@medium`처럼 `@`로 effort를 붙인다. Claude Code 계정의 `opus`/`sonnet`은 항상 최신 모델로 연결된다.
 - `hx auth add`로 Claude/Codex 등 계정을 추가하면 어느 등급에 넣을지 물어본다 (맨 뒤에 추가 — 순서는 config에서 바꾼다).
 - 계정은 **지금 실행 중인 작업 수 → 모델 계열별 사용량 → 총 사용량** 순으로 적게 쓴 쪽을 골라서 고르게 쓴다.
 - 쿼터가 떨어지면 그 계정의 해당 모델 계열만 30분 쉬고, 다른 계정으로 바로 넘어간다. 서버가 바쁘면(503) 잠시 뒤 재시도한다.

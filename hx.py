@@ -72,7 +72,7 @@ DEFAULT_CONFIG = {
     "tiers": {
         "hard": ["claude-opus-5-5-high", "gemini-4-carbon-high", "claude:opus", "gemini-4-neon-high",
                  "gemini-4-hydrogen-xhigh"],
-        "normal": ["gemini-4-hydrogen-high", "claude:sonnet", "claude-sonnet-5-5-medium"],
+        "normal": ["claude-sonnet-5-5-medium", "claude:sonnet@medium", "gemini-4-hydrogen-high"],
         "easy": ["gemini-4-hydrogen-low", "claude:haiku"],
     },
     # used only when every account is out of quota for all of a tier's models
@@ -759,8 +759,10 @@ def agent_cmd(cfg, model, prompt, wt):
         return [b, "-p", prompt, "--model", m, "--dangerously-skip-permissions",
                 "--print-timeout", cfg["task_timeout"], "--add-dir", str(wt)]
     if kind == "claude":
+        # claude:sonnet@medium → --model sonnet --effort medium
+        m, _, effort = m.partition("@")
         return [b, "-p", prompt, "--dangerously-skip-permissions", "--add-dir", str(wt)] + \
-               (["--model", m] if opt else [])
+               (["--model", m] if m not in ("", "default") else []) + (["--effort", effort] if effort else [])
     if kind == "codex":
         return [b, "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-C", str(wt)] + \
                (["-m", m] if opt else []) + [prompt]
@@ -898,7 +900,7 @@ def agent_signed_in(cfg, name, timeout=40):
 def model_family(model):
     kind, mid = parse_model(model)
     if kind != "antigravity":
-        m = mid.lower()
+        m = mid.lower().split("@")[0]
         fam = next((f for f in ("opus", "sonnet", "haiku") if f in m), m)
         return f"{kind}:{fam}"
     m = mid.lower()
