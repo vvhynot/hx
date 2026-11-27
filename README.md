@@ -126,8 +126,8 @@ hx sync                            # PR 머지 여부 바로 확인
 Antigravity는 플랜마다 모델이 다르다 (2026-11-30부터 Free/Plus는 Hydrogen만, Pro는 Neon·Carbon·Hydrogen + Claude 5.5).
 ```bash
 hx auth plan                 # 플랜과 계정별 지정 보기
-hx auth plan acc1 free       # free: gemini-4-hydrogen-* 만 (rank 1)
-hx auth plan acc3 pro        # pro: 전부 (rank 2)
+hx auth plan acc1 plus       # free / plus: gemini-4-hydrogen-* 만 (rank 1 / 2)
+hx auth plan acc3 pro        # pro: 전부 (rank 3)
 ```
 - 계정이 쓸 수 있는 모델 = agy가 그 계정에 주는 목록 ∩ 플랜이 허용하는 패턴. 플랜은 config의 `plans`에서 고친다.
 - 여러 계정이 같은 모델을 쓸 수 있으면 **rank가 낮은 플랜부터** 쓴다. 그래서 Hydrogen은 무료 계정들이 먼저 맡고,

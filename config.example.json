@@ -44,8 +44,14 @@
         "gemini-4-hydrogen-*"
       ]
     },
-    "pro": {
+    "plus": {
       "rank": 2,
+      "models": [
+        "gemini-4-hydrogen-*"
+      ]
+    },
+    "pro": {
+      "rank": 3,
       "models": [
         "*"
       ]

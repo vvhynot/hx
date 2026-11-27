@@ -80,8 +80,9 @@ DEFAULT_CONFIG = {
     # accounts can run a model, the lowest rank goes first, so paid quota is kept for what only it can do.
     # Set an account's plan with `hx auth plan acc3 pro`; accounts without a plan run anything at rank 0.
     "plans": {
-        "free": {"rank": 1, "models": ["gemini-4-hydrogen-*"]},
-        "pro": {"rank": 2, "models": ["*"]},
+        "free": {"rank": 1, "models": ["gemini-4-hydrogen-*"]},  # Google AI Free / Plus: Hydrogen only
+        "plus": {"rank": 2, "models": ["gemini-4-hydrogen-*"]},
+        "pro": {"rank": 3, "models": ["*"]},
     },
     "task_timeout": "60m",
     "quota_cooldown_min": 30,
