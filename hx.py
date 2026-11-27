@@ -1,0 +1,2736 @@
+#!/usr/bin/python3
+"""hx — leader/worker agent harness for herdr + coding-agent CLIs.
+
+Leader  : Claude Code (Opus) — plans, creates tasks, reviews, approves/rejects.
+Workers : `hx dispatch` hands queued tasks to worker slots (w1..wN). Each task runs in its own git worktree,
+          opened as a herdr sub-workspace under the leader, with one of the agent CLIs
+          (Antigravity agy, Claude Code, Codex, OpenCode, pi).
+Accounts: every account keeps its sign-in in its own directory (~/.hx/accounts/<name>/), signed in once,
+          balanced automatically. `hx auth add` sets up a new one.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import uuid
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+WIN = os.name == "nt"
+MAC = sys.platform == "darwin"
+if WIN:
+    import ctypes
+    import msvcrt
+else:
+    import fcntl
+
+REAL_HOME = Path(os.environ.get("HX_REAL_HOME") or Path.home())
+HX_HOME = Path(os.environ.get("HX_HOME") or REAL_HOME / ".hx")
+CONFIG_PATH = HX_HOME / "config.json"
+STATE_DIR = HX_HOME / "state"
+ACC_STATE = STATE_DIR / "accounts.json"
+ACC_LOCK = STATE_DIR / "accounts.lock"
+SRC_DIR = Path(__file__).resolve().parent
+# ~/.hx/leader.md overrides the leader prompt that ships next to hx.py
+LEADER_PROMPT = HX_HOME / "leader.md" if (HX_HOME / "leader.md").exists() else SRC_DIR / "leader.md"
+
+DEFAULT_CONFIG = {
+    "agy_path": shutil.which("agy") or str(REAL_HOME / ".local/bin/agy"),
+    "claude_path": "claude",
+    "leader_model": "opus",
+    # auto = leader runs tests/builds without asking you (Claude Code auto mode)
+    "leader_permission_mode": "auto",
+    # push the base branch after every approved merge (only if the remote exists)
+    "auto_push": True,
+    "push_remote": "origin",
+    "workers": 3,
+    # machines hx can drive over SSH: `hx --on win up "goal"`. ssh = host alias in ~/.ssh/config (as seen from
+    # the other machine); repos_root maps ~/Developer/<repo> here to <repos_root>/<repo> there.
+    # "machine" names this computer (default: the first entry whose os matches). Example:
+    #   {"mac": {"ssh": "mac", "os": "mac", "repos_root": "~/Developer"},
+    #    "win": {"ssh": "mypc", "os": "windows", "repos_root": "C:\\Users\\me\\Developer"}}
+    "machines": {},
+    "machine": "",
+    # herdr session hx uses ("" = the default session that a plain `herdr` attaches to)
+    "herdr_session": "",
+    # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
+    "accounts": [],
+    # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
+    "agent_paths": {},
+    # tier -> models in priority order; the next one is used only when the earlier ones are out of quota.
+    # Plain IDs are Antigravity models; other agents use "<agent>:<model>" — claude:opus, codex:default,
+    # opencode:anthropic/claude-sonnet-4-6, pi:default ("default" = that CLI's own default model).
+    "tiers": {
+        "hard": ["gemini-4-neon-high", "gemini-4-argon", "claude-opus-4-6-thinking", "claude-sonnet-4-6", "gemini-4-hydrogen-xhigh"],
+        "normal": ["gemini-4-hydrogen-high", "gemini-3.8-flash-high", "claude-sonnet-4-6"],
+        "easy": ["gemini-4-hydrogen-low", "gemini-3.8-flash-low"],
+    },
+    # used only when every account is out of quota for all of a tier's models
+    "fallback_models": ["claude-sonnet-4-6", "gemini-3.8-flash-high", "gpt-oss-120b-medium"],
+    "task_timeout": "60m",
+    "quota_cooldown_min": 30,
+    # 503 "no capacity" etc. — not the account's fault: wait and retry
+    "capacity_retries": 5,
+    "capacity_wait_sec": 60,
+    "account_error_patterns": ["verify your account", "not eligible", "please sign in", "launch the cli without arguments"],
+    "quota_patterns": ["RESOURCE_EXHAUSTED", "quota", "rate limit", "rate-limit",
+                       "exhausted", "usage limit", "too many requests"],
+    "notify_leader": True,
+    "poll_sec": 3,
+    # keep the Mac awake (idle + system sleep on AC) while hx workers are running; the display may still sleep
+    "prevent_sleep": True,
+    # how often workers check GitHub for merged PRs (`hx sync` checks immediately)
+    "pr_sync_sec": 300,
+    # dotfiles symlinked from your real HOME into each account HOME so tools keep working
+    "home_links": [".gitconfig", ".ssh", ".npmrc", ".nvm", ".cargo", ".rustup", ".pyenv",
+                   ".bun", ".deno", ".config/git", ".gradle", ".m2", ".docker", ".zshrc"],
+}
+
+ACTIVE = ("queued", "running")
+C = {"r": "\033[31m", "g": "\033[32m", "y": "\033[33m", "b": "\033[34m", "m": "\033[35m",
+     "c": "\033[36m", "d": "\033[2m", "B": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+STATUS_COLOR = {"backlog": "d", "queued": "y", "running": "c", "review": "m", "pr": "b", "merged": "g",
+                "failed": "r", "cancelled": "d", "closed": "d"}
+DONE = ("merged", "cancelled", "closed")
+
+
+# ───────────────────────────── utils ─────────────────────────────
+
+def die(msg, code=1):
+    print(f"{C['r']}hx: {msg}{C['0']}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return time.time()
+
+
+def ts(t=None):
+    return datetime.datetime.fromtimestamp(t or now()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def read_json(p, default=None):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def write_json(p, data):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + f".tmp{os.getpid()}")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, p)
+
+
+@contextmanager
+def flock(path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as f:
+        if WIN:
+            f.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    pass  # LK_LOCK gives up after ~10s; keep waiting
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def run(cmd, cwd=None, check=True, env=None, capture=True):
+    r = subprocess.run(cmd, cwd=cwd, env=env, text=True,
+                       stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.STDOUT if capture else None)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(map(str, cmd))} failed:\n{r.stdout or ''}")
+    return r
+
+
+def git(repo_dir, *args, check=True):
+    return run(["git", "-C", str(repo_dir), *args], check=check)
+
+
+def replace_process(cmd, env=None):
+    """exec on Unix; Windows has no real exec, so run it and exit with its code."""
+    if WIN:
+        exe = shutil.which(cmd[0], path=(env or os.environ).get("PATH")) or cmd[0]
+        sys.exit(subprocess.call([exe, *cmd[1:]], env=env))
+    if env is None:
+        os.execvp(cmd[0], cmd)
+    os.execvpe(cmd[0], cmd, env)
+
+
+def pid_alive(pid):
+    if not pid or int(pid) <= 0:
+        return False  # os.kill(0, …) targets the whole process group and would always "succeed"
+    if WIN:  # os.kill(pid, 0) would send CTRL_C_EVENT on Windows
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    user = read_json(CONFIG_PATH, {})
+    cfg.update(user)
+    return cfg
+
+
+def ensure_global():
+    HX_HOME.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_PATH.exists():
+        write_json(CONFIG_PATH, DEFAULT_CONFIG)
+
+
+# ───────────────────────────── herdr ─────────────────────────────
+
+def herdr_env():
+    env = dict(os.environ)
+    s = load_config().get("herdr_session")
+    # inside a herdr pane the socket is inherited; outside, pick the configured session (default if empty)
+    if s and not env.get("HERDR_SOCKET_PATH") and not env.get("HERDR_SESSION"):
+        env["HERDR_SESSION"] = s
+    return env
+
+
+def herdr_run(*args, timeout=60):
+    try:
+        return subprocess.run(["herdr", *args], env=herdr_env(), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+
+
+def herdr(*args, timeout=60):
+    """Run a herdr API command → (result dict or None, error text)."""
+    r = herdr_run(*args, timeout=timeout)
+    if r is None:
+        return None, "herdr not available"
+    try:
+        out = json.loads(r.stdout or "{}")
+    except ValueError:
+        out = {}
+    if r.returncode != 0 or "result" not in out:
+        return None, (r.stderr or r.stdout or "").strip()
+    return out["result"], ""
+
+
+def herdr_up():
+    return herdr("workspace", "list")[0] is not None
+
+
+def spawn_detached(cmd, log_path, env=None):
+    """Start a background process that outlives this terminal."""
+    log = open(log_path, "a")
+    kw = dict(env=env or dict(os.environ), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    if WIN:
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            return subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kw)  # + BREAKAWAY_FROM_JOB
+        except OSError:
+            return subprocess.Popen(cmd, creationflags=flags, **kw)
+    return subprocess.Popen(cmd, start_new_session=True, **kw)
+
+
+def herdr_workspaces():
+    res, _ = herdr("workspace", "list")
+    return {w["workspace_id"]: w for w in (res or {}).get("workspaces", [])}
+
+
+def ensure_herdr_server():
+    """Start a headless herdr server if none is running; panes live there and `herdr` attaches to it."""
+    if not shutil.which("herdr"):
+        die("herdr not found — " + ("irm https://herdr.dev/install.ps1 | iex" if WIN else "brew install herdr"))
+    if herdr_up():
+        return False
+    if over_ssh_mac():
+        print(f"{C['y']}warning: starting the herdr server from an SSH session — accounts whose sign-in sits in "
+              f"the macOS keychain may fail in it. Better: open herdr once on the Mac itself.{C['0']}")
+    spawn_detached(["herdr", "server"], STATE_DIR / "herdr-server.log", herdr_env())
+    for _ in range(50):
+        time.sleep(0.2)
+        if herdr_up():
+            return True
+    die("could not start the herdr server (see ~/.hx/state/herdr-server.log)")
+
+
+def pane_run(pane, command):
+    return herdr("pane", "run", pane, command)
+
+
+def pane_procs(pane):
+    """Command lines of the pane's foreground processes ('' if none / unknown)."""
+    res, _ = herdr("pane", "process-info", "--pane", pane)
+    procs = ((res or {}).get("process_info") or {}).get("foreground_processes") or []
+    return "\n".join(p.get("cmdline", "") for p in procs)
+
+
+def send_to_pane(pane, text):
+    """Submit one message to the agent in a pane. False if no agent is up there or it sits at a dialog."""
+    # only through a recognised agent: text typed into a bare shell (leader not started yet / exited) is lost
+    res, _ = herdr("agent", "prompt", pane, text)
+    return res is not None
+
+
+
+# ───────────────────────────── repo / tasks ─────────────────────────────
+
+class Repo:
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.dir = self.root / ".hx"
+        self.tasks = self.dir / "tasks"
+        self.logs = self.dir / "logs"
+        self.wt = self.dir / "wt"
+        self.workers = self.dir / "workers"
+        self.lock = self.dir / "lock"
+        self.session = self.dir / "session.json"
+        self.settings_path = self.dir / "settings.json"
+        self.epics = self.dir / "epics"
+
+    @property
+    def mode(self):
+        """team = approve opens a PR (default) · solo = approve merges + pushes directly."""
+        return read_json(self.settings_path, {}).get("mode", "team")
+
+    def ensure(self):
+        for d in (self.tasks, self.logs, self.wt, self.workers, self.epics):
+            d.mkdir(parents=True, exist_ok=True)
+        common = git(self.root, "rev-parse", "--git-common-dir").stdout.strip()
+        excl = (self.root / common if not os.path.isabs(common) else Path(common)) / "info" / "exclude"
+        excl.parent.mkdir(parents=True, exist_ok=True)
+        cur = excl.read_text() if excl.exists() else ""
+        if ".hx/" not in cur.split():
+            with open(excl, "a") as f:
+                f.write(("" if cur.endswith("\n") or not cur else "\n") + ".hx/\n")
+        return self
+
+    # task io
+    def tpath(self, tid):
+        return self.tasks / f"{tid}.json"
+
+    def load(self, tid):
+        tid = norm_tid(tid)
+        t = read_json(self.tpath(tid))
+        if not t:
+            die(f"task {tid} not found")
+        return t
+
+    def save(self, t):
+        t["updated"] = now()
+        write_json(self.tpath(t["id"]), t)
+
+    def all(self):
+        out = []
+        for p in sorted(self.tasks.glob("T-*.json")):
+            t = read_json(p)
+            if t:
+                out.append(t)
+        return out
+
+    def next_id(self):
+        n = 0
+        for p in self.tasks.glob("T-*.json"):
+            try:
+                n = max(n, int(p.stem[2:]))
+            except ValueError:
+                pass
+        return f"T-{n + 1:03d}"
+
+    def current_branch(self):
+        return git(self.root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
+def norm_tid(tid):
+    tid = str(tid).upper()
+    if tid.isdigit():
+        tid = f"T-{int(tid):03d}"
+    if not tid.startswith("T-"):
+        tid = "T-" + tid
+    return tid
+
+
+def find_repo(arg=None, create=True):
+    start = Path(arg or os.environ.get("HX_REPO") or os.getcwd()).expanduser().resolve()
+    # if we are inside a task worktree, jump to the owning repo
+    parts = start.parts
+    if ".hx" in parts:
+        start = Path(*parts[:parts.index(".hx")])
+    r = run(["git", "-C", str(start), "rev-parse", "--show-toplevel"], check=False)
+    if r.returncode != 0:
+        die(f"{start} is not inside a git repository (run `git init` first)")
+    repo = Repo(r.stdout.strip())
+    if create:
+        repo.ensure()
+    return repo
+
+
+def deps_ok(repo, t):
+    for d in t.get("depends_on") or []:
+        dt = read_json(repo.tpath(d))
+        if not dt or dt["status"] != "merged":
+            return False
+    return True
+
+
+# ───────────────────────────── github ─────────────────────────────
+
+LABELS = {"hx:epic": ("5319e7", "hx long-term plan"), "hx:task": ("0e8a16", "hx worker task")}
+
+
+def gh(repo, *args, check=True):
+    if not shutil.which("gh"):
+        die("gh is not installed (brew install gh)")
+    return run(["gh", *args], cwd=repo.root, check=check)
+
+
+def gh_ok(repo):
+    if not shutil.which("gh"):
+        return False, "gh not installed — brew install gh"
+    if run(["gh", "auth", "status"], check=False).returncode != 0:
+        return False, "gh not signed in — run `gh auth login`"
+    if run(["gh", "repo", "view", "--json", "nameWithOwner"], cwd=repo.root, check=False).returncode != 0:
+        return False, "repo has no GitHub remote — `gh repo create` or `git remote add origin …`"
+    return True, ""
+
+
+def require_gh(repo, why="this"):
+    ok, reason = gh_ok(repo)
+    if not ok:
+        die(f"GitHub is required for {why}: {reason}")
+
+
+def ensure_labels(repo):
+    marker = repo.dir / "labels_ok"
+    if marker.exists():
+        return
+    for name, (color, desc) in LABELS.items():
+        gh(repo, "label", "create", name, "--color", color, "--description", desc, "--force", check=False)
+    marker.write_text(ts())
+
+
+def gh_number(out, kind):
+    m = re.findall(rf"https://\S+/{kind}/(\d+)", out or "")
+    if not m:
+        die(f"could not parse gh output:\n{out}")
+    url = re.findall(rf"https://\S+/{kind}/\d+", out)[-1]
+    return int(m[-1]), url
+
+
+def issue_create(repo, title, body, label):
+    ensure_labels(repo)
+    r = gh(repo, "issue", "create", "--title", title, "--body", body or "-", "--label", label)
+    return gh_number(r.stdout, "issues")
+
+
+def link_sub_issue(repo, parent, child):
+    """Attach child as a GitHub sub-issue of parent; fall back to a task-list line in the parent body."""
+    cid = gh(repo, "api", f"repos/{{owner}}/{{repo}}/issues/{child}", "--jq", ".id", check=False).stdout.strip()
+    if cid.isdigit():
+        r = gh(repo, "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues",
+               "-F", f"sub_issue_id={cid}", check=False)
+        if r.returncode == 0:
+            return
+    body = gh(repo, "issue", "view", str(parent), "--json", "body", "--jq", ".body", check=False).stdout
+    gh(repo, "issue", "edit", str(parent), "--body", body.rstrip() + f"\n- [ ] #{child}", check=False)
+
+
+def has_remote(repo, cfg):
+    return git(repo.root, "remote", "get-url", cfg.get("push_remote", "origin"), check=False).returncode == 0
+
+
+def resolve_base(repo, cfg, t):
+    """team mode branches from the freshly fetched remote base (merged PRs live there)."""
+    remote = cfg.get("push_remote", "origin")
+    if repo.mode == "team" and has_remote(repo, cfg):
+        git(repo.root, "fetch", "-q", remote, t["base"], check=False)
+        ref = f"{remote}/{t['base']}"
+        if git(repo.root, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
+            return ref
+    return t["base"]
+
+
+def sync_prs(repo, cfg=None, force=False):
+    """Detect PRs merged/closed on GitHub → mark tasks merged (unblocks dependents)."""
+    if not shutil.which("gh"):
+        return []
+    cfg = cfg or load_config()
+    changed = []
+    with flock(repo.lock):
+        stamp = repo.dir / "last_sync"
+        if not force and stamp.exists() and now() - stamp.stat().st_mtime < cfg["pr_sync_sec"]:
+            return []
+        stamp.write_text(ts())
+        for t in repo.all():
+            if t["status"] != "pr" or not t.get("pr"):
+                continue
+            r = gh(repo, "pr", "view", str(t["pr"]), "--json", "state", check=False)
+            if r.returncode != 0:
+                continue
+            try:
+                state = json.loads(r.stdout)["state"]
+            except (ValueError, KeyError):
+                continue
+            if state == "MERGED":
+                t["status"] = "merged"
+                t["merged_at"] = now()
+            elif state == "CLOSED":
+                t["status"] = "closed"
+            else:
+                continue
+            repo.save(t)
+            remove_worktree(repo, t, delete_branch=True)
+            changed.append(t)
+    if changed:
+        cfg = cfg or load_config()
+        for t in changed:
+            unblocked = [x["id"] for x in repo.all() if x["status"] == "queued"
+                         and t["id"] in (x.get("depends_on") or []) and deps_ok(repo, x)]
+            extra = f" → unblocked {', '.join(unblocked)}" if unblocked else ""
+            notify_leader(repo, cfg, f"PR #{t['pr']} ({t['id']}) {t['status']}{extra}")
+    return changed
+
+
+# ───────────────────────────── accounts ─────────────────────────────
+
+def acc_dir(name):
+    return HX_HOME / "accounts" / name
+
+
+def acc_home(name):
+    return acc_dir(name) / "home"
+
+
+def prepare_home(cfg, name):
+    home = acc_home(name)
+    home.mkdir(parents=True, exist_ok=True)
+    for rel in cfg.get("home_links", []):
+        src, dst = REAL_HOME / rel, home / rel
+        if src.exists() and not dst.exists() and not dst.is_symlink():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                dst.symlink_to(src, target_is_directory=src.is_dir())
+            except OSError:  # Windows without symlink rights: junction for dirs, copy for files
+                if src.is_dir():
+                    run(["cmd", "/d", "/c", "mklink", "/J", str(dst), str(src)], check=False)
+                else:
+                    shutil.copy2(src, dst)
+    return home
+
+
+KEYCHAIN_PW = "hx-local"  # local-only keychain per account HOME; the OAuth files sit next to it anyway
+
+
+def ensure_keychain(home):
+    """agy runs with a fake HOME, where macOS finds no keychain and pops up "Keychain Not Found".
+    Give each account HOME its own keychain. It is named hx.keychain-db because a file named
+    login.keychain-db is tied to the macOS login password and can't be unlocked with -p; the
+    login.keychain-db symlink makes macOS pick it up as the default keychain."""
+    d = home / "Library" / "Keychains"
+    kc = d / "hx.keychain-db"
+    env = dict(os.environ, HOME=str(home))
+    if not kc.exists():
+        d.mkdir(parents=True, exist_ok=True)
+        run(["security", "create-keychain", "-p", KEYCHAIN_PW, str(kc)], env=env, check=False)
+        run(["security", "set-keychain-settings", str(kc)], env=env, check=False)  # no auto-lock
+        link = d / "login.keychain-db"
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to("hx.keychain-db")
+    # keychains lock after reboot; unlock before every agy run (cheap no-op when already unlocked)
+    run(["security", "unlock-keychain", "-p", KEYCHAIN_PW, str(kc)], env=env, check=False)
+
+
+def agy_env(cfg, name):
+    env = dict(os.environ)
+    home = prepare_home(cfg, name)
+    if MAC:
+        ensure_keychain(home)
+    env["HOME"] = str(home)
+    if WIN:  # agy keeps its sign-in under the user profile / roaming app data
+        env["USERPROFILE"] = str(home)
+        env["APPDATA"] = str(home / "AppData" / "Roaming")
+        (home / "AppData" / "Roaming").mkdir(parents=True, exist_ok=True)
+    env["HX_REAL_HOME"] = str(REAL_HOME)
+    env["HX_ACCOUNT"] = name
+    return env
+
+
+# ───────────────────────────── agents ─────────────────────────────
+# An account belongs to one agent CLI. Its sign-in lives in ~/.hx/accounts/<name>/ (a separate HOME for agy,
+# a separate config dir for the others), so several accounts of the same service work side by side.
+
+AGENTS = {
+    "antigravity": {"bin": "agy", "title": "Antigravity CLI (agy)", "login": "Google account",
+                    "install": "install the Antigravity CLI (agy) from https://antigravity.google"},
+    "claude": {"bin": "claude", "title": "Claude Code", "login": "Claude Pro/Max subscription or Console",
+               "install": "curl -fsSL https://claude.ai/install.sh | bash"},
+    "codex": {"bin": "codex", "title": "OpenAI Codex CLI", "login": "ChatGPT account or API key",
+              "install": "npm install -g @openai/codex"},
+    "opencode": {"bin": "opencode", "title": "OpenCode", "login": "any provider (Anthropic, OpenAI, ...)",
+                 "install": "npm install -g opencode-ai"},
+    "pi": {"bin": "pi", "title": "pi coding agent", "login": "subscription OAuth or API key (/login)",
+           "install": "npm install -g @earendil-works/pi-coding-agent"},
+}
+KIND_ALIASES = {"agy": "antigravity", "ag": "antigravity", "gemini": "antigravity", "cc": "claude",
+                "claude-code": "claude", "oc": "opencode"}
+# what `hx auth add` offers to put into the tiers for a new account ("default" = the CLI's own default model)
+AGENT_TIER_MODELS = {
+    "claude": {"hard": "opus", "normal": "sonnet", "easy": "haiku"},
+    "codex": {"hard": "default", "normal": "default"},
+    "opencode": {"normal": "default"},
+    "pi": {"normal": "default"},
+}
+# the cheapest model for `hx auth test`
+AGENT_TEST_MODEL = {"antigravity": "gemini-3.8-flash-low", "claude": "haiku"}
+# sign-in problems of the non-agy CLIs (agy's are in config account_error_patterns)
+AGENT_AUTH_ERRORS = ["not logged in", "please run /login", "authentication_error", "invalid api key",
+                     "invalid x-api-key", "login required", "no models available"]
+
+
+def norm_kind(kind):
+    k = (kind or "antigravity").strip().lower()
+    return KIND_ALIASES.get(k, k)
+
+
+def acc_kind(name):
+    p = acc_dir(name) / "kind"
+    return norm_kind(p.read_text()) if p.exists() else "antigravity"
+
+
+def acc_label(name):
+    p = acc_dir(name) / "label"
+    return p.read_text().strip() if p.exists() else ""
+
+
+def parse_model(model):
+    """'claude:opus' → ('claude', 'opus'); a plain ID is an Antigravity model."""
+    if ":" in model:
+        k, rest = model.split(":", 1)
+        if norm_kind(k) in AGENTS:
+            return norm_kind(k), rest
+    return "antigravity", model
+
+
+def agent_bin(cfg, kind):
+    if kind == "antigravity":
+        return cfg["agy_path"]
+    b = cfg.get("agent_paths", {}).get(kind) or shutil.which(AGENTS[kind]["bin"])
+    if b:
+        return b
+    for d in (REAL_HOME / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin"), REAL_HOME / ".pi/agent/bin"):
+        if (d / AGENTS[kind]["bin"]).exists():
+            return str(d / AGENTS[kind]["bin"])
+    return AGENTS[kind]["bin"]
+
+
+def agent_installed(cfg, kind):
+    b = agent_bin(cfg, kind)
+    return bool(shutil.which(b) or Path(b).exists())
+
+
+def account_env(cfg, name):
+    """Environment that points the account's agent CLI at the account's own sign-in."""
+    kind = acc_kind(name)
+    if kind == "antigravity":
+        return agy_env(cfg, name)
+    env = dict(os.environ, HX_REAL_HOME=str(REAL_HOME), HX_ACCOUNT=name)
+    d = acc_dir(name) / kind
+    d.mkdir(parents=True, exist_ok=True)
+    if kind == "claude":
+        env["CLAUDE_CONFIG_DIR"] = str(d)
+        env.pop("CLAUDECODE", None)  # set when hx itself was started from a Claude Code session
+    elif kind == "codex":
+        env["CODEX_HOME"] = str(d)
+    elif kind == "opencode":
+        for var, sub in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+                         ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")):
+            (d / sub).mkdir(exist_ok=True)
+            env[var] = str(d / sub)
+    elif kind == "pi":
+        env["PI_CODING_AGENT_DIR"] = str(d)
+    return env
+
+
+def agent_cmd(cfg, model, prompt, wt):
+    """Non-interactive run of `model` ('kind:model') on `prompt` inside worktree `wt`."""
+    kind, m = parse_model(model)
+    b = agent_bin(cfg, kind)
+    opt = [] if m in ("", "default") else [m]
+    if kind == "antigravity":
+        # --add-dir is required: without it agy works in its own scratch dir instead of the worktree
+        return [b, "-p", prompt, "--model", m, "--dangerously-skip-permissions",
+                "--print-timeout", cfg["task_timeout"], "--add-dir", str(wt)]
+    if kind == "claude":
+        return [b, "-p", prompt, "--dangerously-skip-permissions", "--add-dir", str(wt)] + \
+               (["--model", m] if opt else [])
+    if kind == "codex":
+        return [b, "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-C", str(wt)] + \
+               (["-m", m] if opt else []) + [prompt]
+    if kind == "opencode":
+        return [b, "run"] + (["--model", m] if opt else []) + [prompt]
+    if kind == "pi":
+        return [b, "-p", "--no-session"] + (["--model", m] if opt else []) + [prompt]
+    die(f"unknown agent '{kind}'")
+
+
+def agent_login(cfg, name):
+    """Interactive sign-in for the account's agent CLI."""
+    kind = acc_kind(name)
+    env, b = account_env(cfg, name), agent_bin(cfg, kind)
+    if kind == "antigravity":
+        home = acc_home(name)
+        print("agy will open the Google sign-in. Use the account you want for this slot.")
+        print(f"After it shows the prompt, exit with {C['B']}/exit{C['0']} or Ctrl+C twice.\n")
+        return subprocess.call([b], env=env, cwd=str(home))
+    if kind == "claude":
+        label = acc_label(name)
+        return subprocess.call([b, "auth", "login"] + (["--email", label] if "@" in label else []), env=env)
+    if kind == "codex":
+        return subprocess.call([b, "login"], env=env)
+    if kind == "opencode":
+        return subprocess.call([b, "auth", "login"], env=env)
+    if kind == "pi":
+        print(f"pi opens. Type {C['B']}/login{C['0']}, finish the sign-in, then {C['B']}/exit{C['0']}.\n")
+        return subprocess.call([b], env=env, cwd=str(acc_dir(name)))
+    die(f"unknown agent '{kind}'")
+
+
+def agent_signed_in(cfg, name, timeout=40):
+    """Ask the CLI whether the account is signed in (no model request)."""
+    kind = acc_kind(name)
+    env, b = account_env(cfg, name), agent_bin(cfg, kind)
+    try:
+        if kind == "antigravity":
+            r = subprocess.run([b, "models"], env=env, cwd=str(acc_home(name)), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=timeout)
+            return r.returncode == 0 and "sign in" not in (r.stdout + r.stderr).lower()
+        if kind == "claude":
+            r = subprocess.run([b, "auth", "status"], env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=timeout)
+            return bool(re.search(r'"loggedIn":\s*true', r.stdout))
+        if kind == "codex":
+            r = subprocess.run([b, "login", "status"], env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=timeout)
+            return r.returncode == 0 and "not logged in" not in (r.stdout + r.stderr).lower()
+        if kind == "opencode":
+            p = acc_dir(name) / "opencode" / "data" / "opencode" / "auth.json"
+            return p.exists() and len(read_json(p, {}) or {}) > 0
+        if kind == "pi":
+            r = subprocess.run([b, "--list-models", "--offline"], env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=timeout)
+            return r.returncode == 0 and "no models available" not in (r.stdout + r.stderr).lower()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+    return False
+
+
+def model_family(model):
+    kind, mid = parse_model(model)
+    if kind != "antigravity":
+        m = mid.lower()
+        fam = next((f for f in ("opus", "sonnet", "haiku") if f in m), m)
+        return f"{kind}:{fam}"
+    m = mid.lower()
+    if "gemini" in m and any(x in m for x in ("pro", "argon", "carbon", "neon")):
+        return "gemini-pro"
+    if "gemini" in m and "hydrogen" in m:
+        return "gemini-hydrogen"
+    if "gemini" in m and "flash" in m:
+        return "gemini-flash"
+    if m.startswith("claude"):
+        return "claude-opus" if "opus" in m else "claude-sonnet" if "sonnet" in m else "claude"
+    if "gpt-oss" in m:
+        return "gpt-oss"
+    return m
+
+
+def over_ssh_mac():
+    """macOS keychains are tied to the GUI login session; an SSH session can't read them."""
+    return MAC and bool(os.environ.get("SSH_CONNECTION"))
+
+
+def check_auth(cfg, name, timeout=40):
+    """True if the account is signed in; keeps the `authed` marker the balancer reads up to date."""
+    ok = agent_signed_in(cfg, name, timeout)
+    marker = acc_dir(name) / "authed"
+    if not ok and over_ssh_mac() and marker.exists():
+        return True  # keychain-stored sign-ins can't be read from an SSH session; keep the last local result
+    if ok and (acc_dir(name) / "blocked").exists():
+        return False  # models works but real requests were refused; `hx auth test` clears this
+    if ok:
+        marker.write_text(ts())
+    elif marker.exists():
+        marker.unlink()
+    return ok
+
+
+def acc_state_load():
+    return read_json(ACC_STATE, {})
+
+
+def acc_entry(st, name):
+    e = st.setdefault(name, {})
+    e.setdefault("runs", 0)
+    e.setdefault("seconds", 0.0)
+    e.setdefault("by_family", {})
+    e.setdefault("cooldown", {})
+    e.setdefault("inflight", [])
+    e.setdefault("last_used", 0)
+    e["inflight"] = [x for x in e["inflight"] if pid_alive(x.get("pid"))]
+    return e
+
+
+def acquire_account(cfg, model, exclude=()):
+    """Pick the least-used signed-in account of the model's agent for this model family.
+    Returns (name, wait_until)."""
+    fam = model_family(model)
+    kind = parse_model(model)[0]
+    with flock(ACC_LOCK):
+        st = acc_state_load()
+        best, best_key, earliest = None, None, None
+        for a in cfg["accounts"]:
+            if a in exclude or acc_kind(a) != kind or not (acc_dir(a) / "authed").exists():
+                continue
+            e = acc_entry(st, a)
+            cd = e["cooldown"].get(fam, 0)
+            if cd > now():
+                earliest = cd if earliest is None else min(earliest, cd)
+                continue
+            key = (len(e["inflight"]), e["by_family"].get(fam, 0), e["runs"], e["last_used"])
+            if best_key is None or key < best_key:
+                best, best_key = a, key
+        if best:
+            e = acc_entry(st, best)
+            e["inflight"].append({"pid": os.getpid(), "model": model})
+            e["last_used"] = now()
+            write_json(ACC_STATE, st)
+        return best, earliest
+
+
+def release_account(name, model, seconds, quota_hit, cfg):
+    fam = model_family(model)
+    with flock(ACC_LOCK):
+        st = acc_state_load()
+        e = acc_entry(st, name)
+        pid = os.getpid()
+        for i, x in enumerate(e["inflight"]):
+            if x.get("pid") == pid:
+                e["inflight"].pop(i)
+                break
+        e["runs"] += 1
+        e["seconds"] += seconds
+        e["by_family"][fam] = e["by_family"].get(fam, 0) + 1
+        if quota_hit:
+            e["cooldown"][fam] = now() + cfg["quota_cooldown_min"] * 60
+        write_json(ACC_STATE, st)
+
+
+def available_models(cfg, max_age=6 * 3600):
+    """Model IDs agy currently offers (cached). None if unknown — then nothing is filtered."""
+    cache = STATE_DIR / "models.json"
+    c = read_json(cache, {})
+    if c.get("models") and now() - c.get("ts", 0) < max_age:
+        return set(c["models"])
+    for a in cfg["accounts"]:
+        if acc_kind(a) != "antigravity" or not (acc_dir(a) / "authed").exists():
+            continue
+        try:
+            r = subprocess.run([cfg["agy_path"], "models"], env=agy_env(cfg, a), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            continue
+        ids = [l.split("\t")[0].strip() for l in r.stdout.splitlines() if "\t" in l]
+        if r.returncode == 0 and ids:
+            write_json(cache, {"ts": now(), "models": ids})
+            return set(ids)
+    return set(c["models"]) if c.get("models") else None
+
+
+def model_usable(cfg, model, avail=None, kinds=None):
+    """A signed-in account of the model's agent exists (and agy offers it, for Antigravity models)."""
+    kind, mid = parse_model(model)
+    if kinds is not None and kind not in kinds:
+        return False
+    return kind != "antigravity" or avail is None or mid in avail
+
+
+def ready_kinds(cfg):
+    return {acc_kind(a) for a in cfg["accounts"] if (acc_dir(a) / "authed").exists()}
+
+
+def tier_chain(cfg, tier):
+    """Tier models in priority order, minus ones no signed-in account can run right now."""
+    models = cfg["tiers"].get(tier)
+    if not models:
+        die(f"unknown tier '{tier}' (have: {', '.join(cfg['tiers'])})")
+    avail, kinds = available_models(cfg), ready_kinds(cfg)
+    usable = [m for m in models if model_usable(cfg, m, avail, kinds)]
+    return usable or models
+
+
+def pick_model(cfg, tier):
+    """First model of the tier (priority order); later ones are used only as quota fallbacks."""
+    return tier_chain(cfg, tier)[0]
+
+
+# ───────────────────────────── worker ─────────────────────────────
+
+WORKER_PROMPT = """You are {worker}, a software engineer on a team. Your lead (a senior reviewer) assigned you the task below.
+
+Rules:
+- Your working directory is {wt} — a git worktree on branch `{branch}`. Only modify files inside it.
+- Never change the machine outside it: no files in ~/.local/bin, shell rc files, global installs or PATH shims.
+  If you need a virtualenv, create it under $TMPDIR, not in the worktree or ~/.local/bin.
+- Do NOT run git commit / push / checkout / rebase / reset. The harness commits your changes for you.
+- Complete the task fully. Build and run relevant tests if the project has them.
+- Keep changes focused on the task; do not reformat unrelated code.
+- When done, reply with a short report: (1) what you changed (files), (2) how you verified it, (3) open issues or doubts.
+
+# Task {id}: {title}{issue}
+
+{spec}
+"""
+
+
+def next_fallback(cfg, t, used):
+    """Next model when every account is out of quota: the tier's next model (priority order), then fallbacks."""
+    avail, kinds = available_models(cfg), ready_kinds(cfg)
+    chain = tier_chain(cfg, t["tier"])
+    chain += [m for m in cfg.get("fallback_models", []) if m not in chain and model_usable(cfg, m, avail, kinds)]
+    for m in chain:
+        if m not in used:
+            return m
+    return None
+
+
+def build_prompt(t, worker, wt, conflict):
+    p = WORKER_PROMPT.format(worker=worker, wt=wt, branch=t["branch"], id=t["id"],
+                             title=t["title"], spec=t.get("spec") or "(no further details)",
+                             issue=f" (GitHub issue #{t['issue']})" if t.get("issue") else "")
+    if t.get("feedback"):
+        p += "\n# Review feedback from your lead — this is a revision. Address EVERY point.\n"
+        for i, fb in enumerate(t["feedback"], 1):
+            p += f"\n## Round {i}\n{fb['text']}\n"
+        p += "\nThe code from your previous attempt is already in the working directory.\n"
+    if conflict:
+        p += ("\n# IMPORTANT: merge conflict\nThe base branch was merged into your branch and has conflicts. "
+              "Resolve all conflict markers (<<<<<<< ======= >>>>>>>) first, keeping both sides' intent.\n")
+    return p
+
+
+def set_worker_state(repo, worker, **kw):
+    p = repo.workers / f"{worker}.json"
+    d = read_json(p, {})
+    d.update(kw, pid=os.getpid(), ts=now())
+    write_json(p, d)
+
+
+def claim_task(repo, worker):
+    with flock(repo.lock):
+        cands = []
+        for t in repo.all():
+            if t["status"] != "queued" or not deps_ok(repo, t):
+                continue
+            if t.get("worker") and t["worker"] != worker:
+                continue
+            pref = t.get("prefer_worker")
+            # give the previous worker 60s to pick up its own revision
+            if pref and pref != worker and now() - t.get("requeued_at", 0) < 60:
+                continue
+            cands.append((0 if pref == worker else 1, t.get("priority", 0) * -1, t["id"], t))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: x[:3])
+        t = cands[0][3]
+        t["status"] = "running"
+        t["running_worker"] = worker
+        repo.save(t)
+        return t
+
+
+def ensure_worktree(repo, t, cfg):
+    wt = repo.wt / t["id"]
+    t["base_ref"] = base_ref = resolve_base(repo, cfg, t)
+    conflict = False
+    if not (wt / ".git").exists():
+        exists = git(repo.root, "rev-parse", "--verify", "--quiet", t["branch"], check=False).returncode == 0
+        if exists:
+            git(repo.root, "worktree", "add", str(wt), t["branch"])
+        else:
+            git(repo.root, "worktree", "add", "-b", t["branch"], str(wt), base_ref)
+    else:
+        # bring in latest base so revisions don't drift
+        r = git(wt, "merge", "--no-edit", base_ref, check=False)
+        if r.returncode != 0:
+            conflict = "CONFLICT" in (r.stdout or "")
+            if not conflict:
+                git(wt, "merge", "--abort", check=False)
+    return wt, conflict
+
+
+def notify_leader(repo, cfg, msg):
+    print(f"{C['m']}» {msg}{C['0']}")
+    sess = read_json(repo.session, {})
+    if sess.get("mux") != "herdr":
+        return
+    herdr("notification", "show", "hx", "--body", msg)
+    if cfg.get("notify_leader") and sess.get("leader_pane"):
+        deliver_leader(repo, f"[hx] {msg}")
+
+
+def deliver_leader(repo, msg=None):
+    """Send queued [hx] messages to the leader. While the leader waits at an approval dialog they stay
+    queued; idle workers retry every poll."""
+    qpath = repo.dir / "leader_queue.json"
+    if msg is None and not qpath.exists():
+        return
+    pane = read_json(repo.session, {}).get("leader_pane")
+    with flock(repo.dir / "leader_queue.lock"):
+        q = read_json(qpath, [])
+        if msg:
+            q.append(msg)
+        while q and pane and send_to_pane(pane, q[0]):
+            q.pop(0)
+        if q and pane:
+            write_json(qpath, q[-50:])
+        elif qpath.exists():
+            qpath.unlink()
+
+
+def duration_sec(s):
+    m = re.fullmatch(r"\s*(\d+)\s*([smh]?)\s*", str(s))
+    if not m:
+        return 3600
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
+    cmd = agent_cmd(cfg, model, prompt, wt)
+    env = account_env(cfg, account)
+    limit = duration_sec(cfg["task_timeout"]) + 120  # agy enforces its own; this covers the other CLIs
+    start = now()
+    with open(log_path, "a") as log:
+        log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} =====\n")
+        log.flush()
+        proc = subprocess.Popen(cmd, cwd=str(wt), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        out_lines = []
+        cancelled = {"v": False}
+
+        def watch():
+            while proc.poll() is None:
+                cur = read_json(repo.tpath(t["id"]), {})
+                if cur.get("status") == "cancelled":
+                    cancelled["v"] = True
+                    proc.terminate()
+                    return
+                if now() - start > limit:
+                    log.write(f"\n===== hx: timeout after {cfg['task_timeout']} =====\n")
+                    proc.terminate()
+                    return
+                time.sleep(2)
+
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log.write(line)
+                out_lines.append(line)
+            rc = proc.wait()
+        except BaseException:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            with flock(repo.lock):
+                cur = read_json(repo.tpath(t["id"]), {})
+                if cur.get("status") == "running":
+                    cur["status"] = "queued"
+                    cur.pop("running_worker", None)
+                    repo.save(cur)
+            raise
+        log.write(f"\n===== exit {rc} after {int(now() - start)}s =====\n")
+    return rc, "".join(out_lines), now() - start, cancelled["v"]
+
+
+def classify_error(cfg, rc, out):
+    """None on success, else 'account' | 'quota' | 'capacity' | 'other'.
+    agy prints a final `AGY_ERROR: {json}` line (status, error_code, retryable) on failure."""
+    if rc == 0:
+        return None
+    lines = out.splitlines()
+    tail = "\n".join(lines[-40:]).lower()
+    info = {}
+    for line in reversed(lines):
+        if line.startswith("AGY_ERROR:"):
+            try:
+                info = json.loads(line[len("AGY_ERROR:"):].strip())
+            except ValueError:
+                pass
+            break
+    if any(p in tail for p in cfg.get("account_error_patterns", []) + AGENT_AUTH_ERRORS):
+        return "account"
+    code, status = info.get("error_code"), str(info.get("status", "")).upper()
+    if code == 429 or status == "RESOURCE_EXHAUSTED" or any(p.lower() in tail for p in cfg["quota_patterns"]):
+        return "quota"
+    if info.get("retryable") or code in (500, 502, 503, 504) or status in ("UNAVAILABLE", "DEADLINE_EXCEEDED"):
+        return "capacity"
+    return "other"
+
+
+def block_account(name, reason):
+    m = acc_dir(name) / "authed"
+    if m.exists():
+        m.unlink()
+    (acc_dir(name) / "blocked").write_text(f"{ts()} {reason}")
+
+
+def process_task(repo, cfg, worker, t):
+    wt, conflict = ensure_worktree(repo, t, cfg)
+    model = t.get("model") or pick_model(cfg, t["tier"])
+    t["current_model"] = model
+    repo.save(t)
+    attempt_no = len(t.get("attempts", [])) + 1
+    prompt = build_prompt(t, worker, wt, conflict)
+    log_path = repo.logs / f"{t['id']}.log"
+    tried = []
+    used_models = [model]
+    capacity_tries = 0
+    while True:
+        account, wait_until = acquire_account(cfg, model, exclude=tried)
+        if not account and (wait_until or tried) and not t.get("model"):
+            # out of quota for this model on every account → fall back (explicit -m models never switch)
+            nxt = next_fallback(cfg, t, used_models)
+            if nxt:
+                print(f"{C['y']}no quota left for {model} on any account → falling back to {nxt}{C['0']}")
+                model = nxt
+                used_models.append(nxt)
+                tried = []
+                cur = repo.load(t["id"])
+                cur["current_model"] = model
+                repo.save(cur)
+                continue
+        if not account:
+            if wait_until:
+                # every account cooling down for this model family: hand task back and wait
+                t = repo.load(t["id"])
+                t["status"] = "queued"
+                t.pop("running_worker", None)
+                repo.save(t)
+                w = int(wait_until - now())
+                print(f"{C['y']}all accounts cooling down for {model_family(model)}; waiting {w // 60}m{C['0']}")
+                set_worker_state(repo, worker, status="cooldown", task=None)
+                time.sleep(min(max(w, 30), 600))
+                return
+            reason = f"no signed-in {parse_model(model)[0]} account (run `hx auth add`)" if not tried else \
+                "quota exhausted on all accounts"
+            t = repo.load(t["id"])
+            t["status"] = "failed"
+            t["error"] = reason
+            repo.save(t)
+            notify_leader(repo, cfg, f"{t['id']} FAILED — {reason}")
+            return
+        tried.append(account)
+        set_worker_state(repo, worker, status="running", task=t["id"], model=model, account=account)
+        print(f"\n{C['B']}{C['c']}▶ {t['id']} {t['title']}{C['0']}  {C['d']}[{model} · {account} · attempt {attempt_no}]{C['0']}\n")
+        rc, out, secs, cancelled = run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path)
+        kind = None if cancelled else classify_error(cfg, rc, out)
+        release_account(account, model, secs, kind == "quota", cfg)
+        if kind == "quota":
+            print(f"{C['y']}quota hit on {account} — cooling {cfg['quota_cooldown_min']}m, trying another account{C['0']}")
+            continue
+        if kind == "account":
+            block_account(account, "needs verification/sign-in")
+            notify_leader(repo, cfg, f"account {account} needs attention (run `hx auth test {account}`); "
+                                     f"{t['id']} moved to another account")
+            continue
+        if kind == "capacity" and capacity_tries < cfg["capacity_retries"]:
+            capacity_tries += 1
+            wait = cfg["capacity_wait_sec"] * capacity_tries
+            print(f"{C['y']}server busy for {model} — retry {capacity_tries}/{cfg['capacity_retries']} in {wait}s{C['0']}")
+            tried.remove(account)
+            time.sleep(wait)
+            continue
+        break
+
+    t = repo.load(t["id"])
+    t.setdefault("attempts", []).append({
+        "n": attempt_no, "worker": worker, "model": model, "account": account,
+        "started": now() - secs, "seconds": int(secs), "exit": rc, "report": out[-6000:],
+    })
+    if cancelled or t["status"] == "cancelled":
+        t["status"] = "cancelled"
+        repo.save(t)
+        print(f"{C['d']}{t['id']} cancelled{C['0']}")
+        return
+    # commit whatever the worker produced
+    git(wt, "add", "-A")
+    has_changes = git(wt, "diff", "--cached", "--quiet", check=False).returncode != 0
+    if has_changes:
+        refs = f"Refs #{t['issue']}\n\n" if t.get("issue") else ""
+        msg = f"{t['id']}: {t['title']}\n\n{refs}hx attempt {attempt_no} · {worker} · {model} · {account}"
+        git(wt, "commit", "-q", "--no-verify", "-m", msg)
+    stat = git(repo.root, "diff", "--shortstat", f"{t.get('base_ref') or t['base']}...{t['branch']}",
+               check=False).stdout.strip()
+    t["diffstat"] = stat
+    t.pop("running_worker", None)
+    if rc == 0:
+        t["status"] = "review"
+        repo.save(t)
+        notify_leader(repo, cfg, f"{t['id']} ready for review ({worker}, {model}) {stat or 'no changes'} → hx show {t['id']}")
+    else:
+        t["status"] = "failed"
+        t["error"] = f"{parse_model(model)[0]} exited {rc}"
+        repo.save(t)
+        notify_leader(repo, cfg, f"{t['id']} FAILED (exit {rc}, {worker}, {model}) → hx show {t['id']}")
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def keep_awake(cfg):
+    """caffeinate bound to this worker's pid: ends by itself when the worker exits (pane closed, hx down…)."""
+    if not cfg.get("prevent_sleep"):
+        return
+    if WIN:  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED, held for the life of this process
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+        return
+    if not shutil.which("caffeinate"):
+        return
+    if pid_alive(int(os.environ.get("HX_CAFFEINATE_PID", "0") or 0)):
+        return  # still running from before a self-restart (execv keeps our pid)
+    p = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    os.environ["HX_CAFFEINATE_PID"] = str(p.pid)
+
+
+def cmd_worker(a):
+    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _interrupt)
+    cfg = load_config()
+    keep_awake(cfg)
+    repo = find_repo(a.repo)
+    worker = a.name
+    print(f"{C['B']}hx worker {worker}{C['0']}  repo={repo.root}")
+    set_worker_state(repo, worker, status="idle", task=None)
+    idle_shown = False
+    src_mtime = os.path.getmtime(__file__)
+    try:
+        while True:
+            if os.path.getmtime(__file__) != src_mtime:
+                print(f"{C['d']}hx updated — restarting worker{C['0']}")
+                replace_process([sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+            cfg = load_config()
+            try:
+                sync_prs(repo, cfg)
+            except Exception:
+                pass
+            try:
+                deliver_leader(repo)
+            except Exception:
+                pass
+            t = claim_task(repo, worker)
+            if not t:
+                if not idle_shown:
+                    print(f"{C['d']}[{ts()}] idle — waiting for tasks…{C['0']}")
+                    set_worker_state(repo, worker, status="idle", task=None)
+                    idle_shown = True
+                time.sleep(cfg["poll_sec"])
+                continue
+            idle_shown = False
+            try:
+                process_task(repo, cfg, worker, t)
+            except Exception as e:  # keep the loop alive
+                cur = read_json(repo.tpath(t["id"]), {})
+                if cur:
+                    cur["status"] = "failed"
+                    cur["error"] = str(e)[-2000:]
+                    repo.save(cur)
+                notify_leader(repo, cfg, f"{t['id']} FAILED — harness error: {str(e).splitlines()[0][:200]}")
+            set_worker_state(repo, worker, status="idle", task=None)
+    except KeyboardInterrupt:
+        set_worker_state(repo, worker, status="stopped", task=None)
+        print("\nworker stopped")
+
+
+# ───────────────────────────── dispatcher: tasks as herdr sub-workspaces ─────────────────────────────
+# `hx up` starts the leader plus one background `hx dispatch` per repo. The dispatcher fills worker slots
+# (w1..wN) with queued tasks; each task's worktree opens as a herdr sub-workspace under the leader's
+# workspace, where `hx run T-00X --slot wN` does the agent run in plain sight. Merged/cancelled tasks close it.
+
+def task_ws_path(repo):
+    return repo.dir / "task_workspaces.json"
+
+
+def task_ws_map(repo):
+    return read_json(task_ws_path(repo), {})
+
+
+def task_ws_set(repo, tid, entry):
+    with flock(repo.dir / "task_workspaces.lock"):
+        m = task_ws_map(repo)
+        if entry is None:
+            m.pop(tid, None)
+        else:
+            m[tid] = {**m.get(tid, {}), **entry}
+        write_json(task_ws_path(repo), m)
+
+
+def same_path(a, b):
+    return bool(a and b) and os.path.realpath(str(a)) == os.path.realpath(str(b))
+
+
+def live_task_ws(repo, tid, live=None):
+    """(workspace, pane) of the task's sub-workspace if it is still open on the task's worktree."""
+    e = task_ws_map(repo).get(tid)
+    if not e:
+        return None, None
+    w = (live if live is not None else herdr_workspaces()).get(e.get("ws"))
+    if w and same_path((w.get("worktree") or {}).get("checkout_path"), repo.wt / tid):
+        return e["ws"], e.get("pane")
+    return None, None
+
+
+def close_task_ws(repo, tid):
+    ws, _ = live_task_ws(repo, tid)
+    if ws:
+        herdr("workspace", "close", ws)
+    if tid in task_ws_map(repo):
+        task_ws_set(repo, tid, None)
+
+
+def short_model(model):
+    kind, mid = parse_model(model or "")
+    mid = re.sub(r"^(gemini|claude)-", "", mid)
+    return mid if kind == "antigravity" else f"{kind}:{mid}"
+
+
+def task_ws_label(t):
+    s = t["status"]
+    if s == "running":
+        return f"{t['id']} · {t.get('running_worker', '')} · {short_model(t.get('current_model') or t.get('model'))}"
+    if s == "pr" and t.get("pr"):
+        return f"{t['id']} · PR #{t['pr']}"
+    return f"{t['id']} · {s}"
+
+
+def slot_state(repo, slot):
+    return read_json(repo.workers / f"{slot}.json", {})
+
+
+def slot_busy(repo, slot):
+    w = slot_state(repo, slot)
+    if w.get("status") == "starting":
+        return now() - w.get("ts", 0) < 120
+    return w.get("status") in ("running", "cooldown") and pid_alive(w.get("pid"))
+
+
+def add_worktree(repo, t, cfg):
+    """Create the task worktree if it doesn't exist yet (revisions reuse it; `hx run` merges the base)."""
+    wt = repo.wt / t["id"]
+    if not (wt / ".git").exists():
+        base_ref = resolve_base(repo, cfg, t)
+        exists = git(repo.root, "rev-parse", "--verify", "--quiet", t["branch"], check=False).returncode == 0
+        if exists:
+            git(repo.root, "worktree", "add", str(wt), t["branch"])
+        else:
+            git(repo.root, "worktree", "add", "-b", t["branch"], str(wt), base_ref)
+    return wt
+
+
+def requeue(repo, tid, slot=None, why=""):
+    with flock(repo.lock):
+        t = read_json(repo.tpath(tid))
+        if t and t["status"] == "running":
+            t["status"] = "queued"
+            t.pop("running_worker", None)
+            t["requeued_at"] = now()
+            if slot:
+                t["prefer_worker"] = slot
+            repo.save(t)
+            print(f"[{ts()}] {tid} re-queued{(' — ' + why) if why else ''}")
+
+
+def launch_task(repo, cfg, t, slot, sess, log):
+    """Open (or reuse) the task's sub-workspace and start `hx run` in it; headless if herdr isn't there."""
+    wt = add_worktree(repo, t, cfg)
+    label = task_ws_label({**t, "current_model": t.get("model") or pick_model(cfg, t["tier"])})
+    set_worker_state(repo, slot, status="starting", task=t["id"])
+    ws = pane = None
+    if sess.get("workspace"):
+        ws, pane = live_task_ws(repo, t["id"])
+        if ws and re.search(r"hx(\.py)? run ", pane_procs(pane) if pane else ""):
+            log(f"{t['id']}: its pane is still busy")
+            return
+        if not ws:
+            res, err = herdr("worktree", "open", "--workspace", sess["workspace"], "--path", str(wt),
+                             "--label", label, "--no-focus")
+            if res:
+                ws, pane = res["workspace"]["workspace_id"], res["root_pane"]["pane_id"]
+            else:
+                log(f"{t['id']}: herdr worktree open failed ({err[:200]}) — running headless")
+    if ws and pane:
+        herdr("workspace", "rename", ws, label)
+        task_ws_set(repo, t["id"], {"ws": ws, "pane": pane, "label": label})
+        pane_run(pane, pane_cmd(repo, f"run {t['id']} --slot {slot}"))
+        log(f"{t['id']} → {slot} in herdr {ws} ({label})")
+        return
+    spawn_detached([sys.executable, str(Path(__file__).resolve()), "-C", str(repo.root), "run", t["id"], "--slot", slot],
+                   repo.logs / f"{t['id']}.out", herdr_env())
+    log(f"{t['id']} → {slot} (headless)")
+
+
+def reconcile(repo, slots, log):
+    """Close sub-workspaces of finished tasks, re-queue runs that died, keep labels current."""
+    live = herdr_workspaces()
+    m = task_ws_map(repo)
+    for t in repo.all():
+        tid = t["id"]
+        if t["status"] == "running" and t.get("running_worker"):
+            w = slot_state(repo, t["running_worker"])
+            if not (slot_busy(repo, t["running_worker"]) and w.get("task") == tid):
+                requeue(repo, tid, t["running_worker"], "its run is gone")
+                continue
+        if tid not in m:
+            continue
+        if t["status"] in DONE:
+            close_task_ws(repo, tid)
+            log(f"{tid} {t['status']} → closed its workspace")
+            continue
+        ws, _ = live_task_ws(repo, tid, live)
+        if not ws:
+            task_ws_set(repo, tid, None)
+            continue
+        want = task_ws_label(t)
+        if m[tid].get("label") != want:
+            herdr("workspace", "rename", ws, want)
+            task_ws_set(repo, tid, {"label": want})
+
+
+def dispatch_pid(repo):
+    try:
+        pid = int((repo.dir / "dispatch.pid").read_text().strip())
+    except (OSError, ValueError):
+        return 0
+    return pid if pid_alive(pid) else 0
+
+
+def start_dispatcher(repo):
+    if dispatch_pid(repo):
+        return False
+    spawn_detached([sys.executable, str(Path(__file__).resolve()), "-C", str(repo.root), "dispatch"],
+                   repo.logs / "dispatch.log", herdr_env())
+    for _ in range(50):
+        time.sleep(0.1)
+        if dispatch_pid(repo):
+            break
+    return True
+
+
+def stop_dispatcher(repo):
+    pid = dispatch_pid(repo)
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    return pid
+
+
+def cmd_dispatch(a):
+    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _interrupt)
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    pidf = repo.dir / "dispatch.pid"
+    other = dispatch_pid(repo)
+    if other and other != os.getpid():
+        die(f"a dispatcher is already running for this repo (pid {other})")
+    pidf.write_text(str(os.getpid()))
+    keep_awake(cfg)
+
+    def log(msg):
+        print(f"[{ts()}] {msg}", flush=True)
+
+    log(f"hx dispatch · {repo.root}")
+    src_mtime = os.path.getmtime(__file__)
+    try:
+        while True:
+            if os.path.getmtime(__file__) != src_mtime:
+                log("hx updated — restarting dispatcher")
+                replace_process([sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+            cfg = load_config()
+            sess = read_json(repo.session, {})
+            slots = [f"w{i}" for i in range(1, int(sess.get("slots") or cfg["workers"]) + 1)]
+            for step in (lambda: sync_prs(repo, cfg), lambda: deliver_leader(repo),
+                         lambda: reconcile(repo, slots, log)):
+                try:
+                    step()
+                except Exception as e:
+                    log(f"warning: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
+            for slot in slots:
+                if slot_busy(repo, slot):
+                    continue
+                t = claim_task(repo, slot)
+                if not t:
+                    continue
+                try:
+                    launch_task(repo, cfg, t, slot, sess, log)
+                except Exception as e:
+                    log(f"{t['id']}: could not start — {str(e).splitlines()[0][:200]}")
+                    set_worker_state(repo, slot, status="idle", task=None)
+                    requeue(repo, t["id"], slot, "start failed")
+            time.sleep(cfg["poll_sec"])
+    except KeyboardInterrupt:
+        log("dispatcher stopped")
+    finally:
+        try:
+            if pidf.read_text().strip() == str(os.getpid()):
+                pidf.unlink()
+        except OSError:
+            pass
+
+
+def cmd_run(a):
+    """One task run in its sub-workspace (started by the dispatcher)."""
+    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _interrupt)
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    tid, slot = norm_tid(a.id), a.slot
+    t = repo.load(tid)
+    if t["status"] != "running" or t.get("running_worker") != slot:
+        print(f"{tid} is '{t['status']}' — nothing to run")
+        return
+    set_worker_state(repo, slot, status="running", task=tid)
+    try:
+        process_task(repo, cfg, slot, t)
+    except KeyboardInterrupt:
+        requeue(repo, tid, slot, "interrupted")
+    except Exception as e:
+        cur = read_json(repo.tpath(tid), {})
+        if cur:
+            cur["status"] = "failed"
+            cur["error"] = str(e)[-2000:]
+            repo.save(cur)
+        notify_leader(repo, cfg, f"{tid} FAILED — harness error: {str(e).splitlines()[0][:200]}")
+    finally:
+        set_worker_state(repo, slot, status="idle", task=None)
+    t = repo.load(tid)
+    print(f"\n{C['B']}{tid} → {fmt_status(t['status'])}{C['0']}  (this workspace closes when the task is merged)")
+
+
+# ───────────────────────────── task commands ─────────────────────────────
+
+def read_spec(a):
+    if a.spec_file == "-" or (not a.spec_file and not a.spec and not sys.stdin.isatty()):
+        return sys.stdin.read().strip()
+    if a.spec_file:
+        return Path(a.spec_file).read_text().strip()
+    return (a.spec or "").strip()
+
+
+def cmd_new(a):
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    if a.tier not in cfg["tiers"]:
+        die(f"unknown tier '{a.tier}' (have: {', '.join(cfg['tiers'])})")
+    base = a.base or repo.current_branch()
+    if base == "HEAD":
+        die("repo has no commits / detached HEAD — make an initial commit first")
+    title, spec = a.title, read_spec(a)
+    issue = url = None
+    github, why = gh_ok(repo) if not a.no_issue or a.issue else (False, "")
+    if repo.mode == "team" and not github and not a.no_issue:
+        die(f"team mode needs GitHub: {why}  (or `hx mode solo`, or --no-issue)")
+    if a.issue:
+        require_gh(repo, "--issue")
+        d = json.loads(gh(repo, "issue", "view", str(a.issue), "--json", "title,body,url").stdout)
+        issue, url = a.issue, d["url"]
+        title = title or d["title"]
+        spec = spec or d["body"]
+    elif github and not a.no_issue:
+        if not title:
+            die("title required")
+        body = spec + (f"\n\nPart of #{a.epic}" if a.epic else "") + f"\n\n<sub>hx · tier {a.tier}</sub>"
+        issue, url = issue_create(repo, title, body, "hx:task")
+        if a.epic:
+            link_sub_issue(repo, a.epic, issue)
+    if not title:
+        die("title required")
+    with flock(repo.lock):
+        tid = repo.next_id()
+        t = {
+            "id": tid, "title": title, "spec": spec, "tier": a.tier, "model": a.model,
+            "worker": a.worker, "status": "backlog" if a.backlog else "queued", "base": base,
+            "branch": f"hx/{tid}", "depends_on": [norm_tid(d) for d in (a.after or [])],
+            "priority": a.priority, "issue": issue, "issue_url": url, "epic": a.epic,
+            "feedback": [], "attempts": [], "created": now(),
+        }
+        repo.save(t)
+    how = a.model or f"tier {a.tier}"
+    where = f" #{issue}" if issue else ""
+    print(f"{C['g']}created {tid}{where}{C['0']} [{how}{', ' + a.worker if a.worker else ''}]"
+          f"{' backlog' if a.backlog else ''} {title}" + (f"\n  {url}" if url else ""))
+
+
+def cmd_start(a):
+    repo = find_repo(a.repo)
+    with flock(repo.lock):
+        for i in a.ids:
+            t = repo.load(i)
+            if t["status"] != "backlog":
+                print(f"{t['id']} is {t['status']}, skipped")
+                continue
+            t["status"] = "queued"
+            repo.save(t)
+            print(f"queued {t['id']} {t['title']}")
+
+
+def cmd_epic(a):
+    repo = find_repo(a.repo)
+    if a.action == "new":
+        if not a.title:
+            die('usage: hx epic new "title" -f plan.md')
+        body = read_spec(a)
+        if gh_ok(repo)[0]:
+            num, url = issue_create(repo, a.title, body, "hx:epic")
+        else:
+            # no GitHub (solo/local repo): keep the epic as a local record with the next free number
+            num = max([int(p.stem) for p in repo.epics.glob("*.json")] + [0]) + 1
+            url = None
+        write_json(repo.epics / f"{num}.json", {"issue": num, "url": url, "title": a.title, "body": body,
+                                                  "local": url is None, "created": now()})
+        print(f"{C['g']}epic #{num}{C['0']} {a.title}" + (f"\n  {url}" if url else "  (local — no GitHub)"))
+        return
+    tasks = repo.all()
+    for p in sorted(repo.epics.glob("*.json"), key=lambda p: int(p.stem)):
+        e = read_json(p, {})
+        mine = [t for t in tasks if t.get("epic") == e["issue"]]
+        counts = {}
+        for t in mine:
+            counts[t["status"]] = counts.get(t["status"], 0) + 1
+        prog = " ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no tasks"
+        print(f"#{e['issue']:<5} {e['title']}{' (local)' if e.get('local') else ''}  {C['d']}{prog}{C['0']}")
+        if a.action == "show" and e.get("local") and e.get("body"):
+            print("\n".join("   │ " + l for l in e["body"].splitlines()))
+        if a.action == "show":
+            for t in mine:
+                print(f"   {t['id']} #{t.get('issue') or '-':<5} {fmt_status(t['status'])} {t['title']}")
+
+
+def cmd_mode(a):
+    repo = find_repo(a.repo)
+    if a.value:
+        s = read_json(repo.settings_path, {})
+        s["mode"] = a.value
+        write_json(repo.settings_path, s)
+    m = repo.mode
+    desc = ("approve → merge into base + push + close issue (no PR)" if m == "solo"
+            else "approve → push branch + open PR that closes the issue (you merge the PR)")
+    print(f"mode: {C['B']}{m}{C['0']} — {desc}")
+    if m == "team":
+        ok, why = gh_ok(repo)
+        if not ok:
+            print(f"{C['y']}warning: {why}{C['0']}")
+
+
+def cmd_sync(a):
+    repo = find_repo(a.repo)
+    ch = sync_prs(repo, force=True)
+    print(f"synced — {len(ch)} PR(s) changed" if ch else "synced — no changes")
+
+
+def fmt_status(s):
+    return f"{C[STATUS_COLOR.get(s, '0')]}{s:<9}{C['0']}"
+
+
+def cmd_ls(a):
+    repo = find_repo(a.repo)
+    try:
+        sync_prs(repo)
+    except Exception:
+        pass
+    tasks = repo.all()
+    if not a.all:
+        tasks = [t for t in tasks if t["status"] not in DONE]
+    if not tasks:
+        print("no tasks" + ("" if a.all else " (use --all to include merged)"))
+        return
+    for t in tasks:
+        model = t.get("current_model") or t.get("model") or t["tier"]
+        who = t.get("running_worker") or (t.get("attempts") or [{}])[-1].get("worker") or t.get("worker") or "-"
+        deps = f" after {','.join(t['depends_on'])}" if t.get("depends_on") else ""
+        tries = len(t.get("attempts", []))
+        ref = f"#{t['issue']}" if t.get("issue") else ""
+        ref += f" PR#{t['pr']}" if t.get("pr") else ""
+        print(f"{t['id']}  {fmt_status(t['status'])} {who:<4} {model:<26} r{tries} {ref:<12} {t['title']}"
+              f"{C['d']}{deps}{C['0']}")
+
+
+def cmd_show(a):
+    repo = find_repo(a.repo)
+    t = repo.load(a.id)
+    print(f"{C['B']}{t['id']}: {t['title']}{C['0']}")
+    print(f"status {fmt_status(t['status'])} tier={t['tier']} model={t.get('model') or '(auto)'} "
+          f"branch={t['branch']} base={t['base']}")
+    if t.get("issue_url"):
+        print(f"issue: {t['issue_url']}" + (f"  (epic #{t['epic']})" if t.get("epic") else ""))
+    if t.get("pr_url"):
+        print(f"PR: {t['pr_url']}")
+    if t.get("depends_on"):
+        print(f"depends on: {', '.join(t['depends_on'])}")
+    if t.get("diffstat"):
+        print(f"diff: {t['diffstat']}")
+    if t.get("error"):
+        print(f"{C['r']}error: {t['error']}{C['0']}")
+    print(f"\n{C['B']}spec{C['0']}\n{t.get('spec') or '-'}")
+    for i, fb in enumerate(t.get("feedback", []), 1):
+        print(f"\n{C['y']}feedback #{i}{C['0']} ({ts(fb['at'])})\n{fb['text']}")
+    for at in t.get("attempts", []):
+        print(f"\n{C['c']}attempt {at['n']}{C['0']} {at['worker']} · {at['model']} · {at['account']} · "
+              f"{at['seconds']}s · exit {at['exit']}")
+        if at is t["attempts"][-1] or a.all:
+            rep = at.get("report", "").strip().splitlines()
+            print("\n".join(rep[-a.lines:]))
+
+
+def cmd_diff(a):
+    repo = find_repo(a.repo)
+    t = repo.load(a.id)
+    args = ["diff"]
+    if a.stat:
+        args.append("--stat")
+    args.append(f"{t.get('base_ref') or t['base']}...{t['branch']}")
+    replace_process(["git", "-C", str(repo.root), *args])
+
+
+def cmd_log(a):
+    repo = find_repo(a.repo)
+    tid = norm_tid(a.id)
+    p = repo.logs / f"{tid}.log"
+    if not p.exists():
+        die(f"no log for {tid} yet")
+    with open(p, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+        sys.stdout.write("".join(lines[-(200 if a.follow else a.lines):]))
+        sys.stdout.flush()
+        while a.follow:
+            line = f.readline()
+            if line:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            else:
+                time.sleep(0.5)
+
+
+def remove_worktree(repo, t, delete_branch):
+    close_task_ws(repo, t["id"])  # its herdr sub-workspace first, so nothing sits in a vanished directory
+    wt = repo.wt / t["id"]
+    if wt.exists():
+        git(repo.root, "worktree", "remove", "--force", str(wt), check=False)
+    if delete_branch:
+        git(repo.root, "branch", "-D", t["branch"], check=False)
+
+
+def cmd_approve(a):
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    if repo.mode == "team":
+        return approve_team(a, cfg, repo)
+    return approve_solo(a, cfg, repo)
+
+
+def approve_team(a, cfg, repo):
+    """Leader approved → push the task branch and open (or update) a PR that closes the issue."""
+    require_gh(repo, "team mode (PRs) — or switch with `hx mode solo`")
+    remote = cfg.get("push_remote", "origin")
+    with flock(repo.lock):
+        t = repo.load(a.id)
+        if t["status"] != "review" and not a.force:
+            die(f"{t['id']} is '{t['status']}', not 'review' (use --force)")
+        base_ref = t.get("base_ref") or t["base"]
+        if git(repo.root, "rev-list", "--count", f"{base_ref}..{t['branch']}").stdout.strip() == "0":
+            die(f"{t['id']} has no commits — reject or cancel it instead")
+    r = git(repo.root, "push", "-u", remote, t["branch"], check=False)
+    if r.returncode != 0:
+        r = git(repo.root, "push", "--force-with-lease", "-u", remote, t["branch"], check=False)
+        if r.returncode != 0:
+            die(f"push failed:\n{r.stdout}")
+    last = (t.get("attempts") or [{}])[-1]
+    rounds = len(t.get("feedback") or [])
+    if t.get("pr"):
+        gh(repo, "pr", "comment", str(t["pr"]), "--body",
+           f"Updated after review round {rounds} ({last.get('worker')} · {last.get('model')}). "
+           f"Approved again by hx leader.", check=False)
+        num, url = t["pr"], t.get("pr_url")
+        verb = "updated"
+    else:
+        report = (last.get("report") or "").strip()[-4000:]
+        body = (f"Closes #{t['issue']}\n\n" if t.get("issue") else "")
+        body += f"## Worker report\n\n{report or '-'}\n\n---\n"
+        body += (f"hx {t['id']} · tier {t['tier']} · {last.get('worker')} · {last.get('model')} · "
+                 f"approved by hx leader after {rounds} review round(s)")
+        if a.message:
+            body = a.message + "\n\n" + body
+        rr = gh(repo, "pr", "create", "--base", t["base"], "--head", t["branch"],
+                "--title", f"{t['title']}" + (f" (#{t['issue']})" if t.get("issue") else ""),
+                "--body", body, check=False)
+        if rr.returncode != 0:
+            die(f"gh pr create failed:\n{rr.stdout}")
+        num, url = gh_number(rr.stdout, "pull")
+        verb = "opened"
+    with flock(repo.lock):
+        t = repo.load(t["id"])
+        t["status"] = "pr"
+        t["pr"], t["pr_url"] = num, url
+        repo.save(t)
+    print(f"{C['g']}PR #{num} {verb}{C['0']} for {t['id']} → {url}")
+    print("the task is done from hx's side; dependents unblock when the PR is merged (hx sync).")
+
+
+def approve_solo(a, cfg, repo):
+    """Solo mode → merge straight into base, push, close the issue."""
+    if has_remote(repo, cfg) and cfg.get("auto_push") and not a.no_push:
+        # PRs merged on GitHub (team mode) may have moved the remote base ahead of us
+        git(repo.root, "pull", "-q", "--ff-only", cfg.get("push_remote", "origin"), repo.current_branch(), check=False)
+    with flock(repo.lock):
+        t = repo.load(a.id)
+        if t["status"] != "review" and not a.force:
+            die(f"{t['id']} is '{t['status']}', not 'review' (use --force to merge anyway)")
+        cur = repo.current_branch()
+        if cur != t["base"]:
+            die(f"main checkout is on '{cur}', task base is '{t['base']}' — checkout base first")
+        ahead = git(repo.root, "rev-list", "--count", f"{t['base']}..{t['branch']}").stdout.strip()
+        if ahead == "0":
+            die(f"{t['id']} has no commits to merge — reject or cancel it instead")
+        msg = a.message or f"hx: merge {t['id']} {t['title']}"
+        if t.get("issue"):
+            msg += f"\n\nCloses #{t['issue']}"
+        r = git(repo.root, "merge", "--no-ff", "-m", msg, t["branch"], check=False)
+        if r.returncode != 0:
+            git(repo.root, "merge", "--abort", check=False)
+            t["status"] = "queued"
+            t["requeued_at"] = now()
+            t["prefer_worker"] = (t.get("attempts") or [{}])[-1].get("worker")
+            t.setdefault("feedback", []).append({"at": now(), "text":
+                "Merge into the base branch failed with conflicts. The base branch has been merged into your "
+                "branch — resolve the conflicts so the result builds and tests pass. Keep your feature intact."})
+            repo.save(t)
+            print(r.stdout)
+            die(f"merge conflict — {t['id']} re-queued for the worker to resolve", 2)
+        t["status"] = "merged"
+        t["merged_at"] = now()
+        t["merge_commit"] = git(repo.root, "rev-parse", "HEAD").stdout.strip()
+        repo.save(t)
+        if not a.keep:
+            remove_worktree(repo, t, delete_branch=True)
+    print(f"{C['g']}merged {t['id']}{C['0']} into {t['base']} ({t['merge_commit'][:9]})")
+    if cfg.get("auto_push") and not a.no_push:
+        remote = cfg.get("push_remote", "origin")
+        if git(repo.root, "remote", "get-url", remote, check=False).returncode == 0:
+            r = git(repo.root, "push", remote, t["base"], check=False)
+            if r.returncode == 0:
+                print(f"pushed {t['base']} → {remote}")
+            else:
+                print(f"{C['y']}push failed (merge kept locally):{C['0']}\n{r.stdout.strip()}")
+    if t.get("issue") and shutil.which("gh"):
+        gh(repo, "issue", "close", str(t["issue"]), "--comment",
+           f"Merged in {t['merge_commit'][:9]} (hx {t['id']}, solo mode).", check=False)
+    unblocked = [x["id"] for x in repo.all() if x["status"] == "queued" and t["id"] in (x.get("depends_on") or [])
+                 and deps_ok(repo, x)]
+    if unblocked:
+        print(f"unblocked: {', '.join(unblocked)}")
+
+
+def cmd_reject(a):
+    repo = find_repo(a.repo)
+    text = a.feedback
+    if a.file:
+        text = Path(a.file).read_text()
+    elif not text and not sys.stdin.isatty():
+        text = sys.stdin.read()
+    if not (text or "").strip():
+        die("feedback is required: hx reject T-001 \"what to fix\"")
+    cfg = load_config()
+    with flock(repo.lock):
+        t = repo.load(a.id)
+        if t["status"] not in ("review", "failed", "pr") and not a.force:
+            die(f"{t['id']} is '{t['status']}' — can only reject review/failed/pr tasks")
+        t.setdefault("feedback", []).append({"at": now(), "text": text.strip()})
+        if a.tier:
+            if a.tier not in cfg["tiers"]:
+                die(f"unknown tier {a.tier}")
+            t["tier"] = a.tier
+            t["model"] = None
+        if a.model:
+            t["model"] = a.model
+        if a.worker:
+            t["worker"] = a.worker
+        last = (t.get("attempts") or [{}])[-1]
+        if not t.get("model") and last.get("model") and not a.tier:
+            t["model"] = last["model"]  # keep the same model for the revision unless escalated
+        t["status"] = "queued"
+        t["requeued_at"] = now()
+        t["prefer_worker"] = last.get("worker")
+        t.pop("error", None)
+        repo.save(t)
+    print(f"{C['y']}rejected {t['id']}{C['0']} → re-queued (round {len(t['feedback'])}, model {t.get('model') or t['tier']})")
+
+
+def cmd_cancel(a):
+    repo = find_repo(a.repo)
+    with flock(repo.lock):
+        t = repo.load(a.id)
+        t["status"] = "cancelled"
+        repo.save(t)
+    if a.clean:
+        remove_worktree(repo, t, delete_branch=True)
+    print(f"cancelled {t['id']}")
+
+
+def cmd_retry(a):
+    repo = find_repo(a.repo)
+    with flock(repo.lock):
+        t = repo.load(a.id)
+        if a.model:
+            t["model"] = a.model
+        if a.tier:
+            t["tier"] = a.tier
+            t["model"] = a.model
+        t["status"] = "queued"
+        t["requeued_at"] = now()
+        t.pop("error", None)
+        repo.save(t)
+    print(f"re-queued {t['id']}")
+
+
+def cmd_wait(a):
+    repo = find_repo(a.repo)
+    ids = [norm_tid(i) for i in a.ids]
+    deadline = now() + a.timeout if a.timeout else None
+    while True:
+        tasks = [repo.load(i) for i in ids] if ids else [t for t in repo.all() if t["status"] in ACTIVE]
+        done = [t for t in tasks if t["status"] not in ACTIVE]
+        if ids and (len(done) == len(ids) or (a.any and done)):
+            break
+        if not ids and not tasks:
+            break
+        if not ids and a.any and any(t["status"] == "review" for t in repo.all()):
+            break
+        if deadline and now() > deadline:
+            print("timeout")
+            break
+        time.sleep(3)
+    cmd_ls(argparse.Namespace(repo=a.repo, all=False))
+
+
+# ───────────────────────────── status ─────────────────────────────
+
+def cmd_status(a):
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    try:
+        sync_prs(repo, cfg)
+    except Exception:
+        pass
+    print(f"{C['B']}repo{C['0']} {repo.root}  base={repo.current_branch()}  mode={C['B']}{repo.mode}{C['0']}")
+    sess = read_json(repo.session, {})
+    pid = dispatch_pid(repo)
+    n = int(sess.get("slots") or cfg["workers"])
+    print(f"\n{C['B']}workers{C['0']}  dispatcher " + (f"{C['g']}running{C['0']} (pid {pid})" if pid
+                                                       else f"{C['y']}not running{C['0']} — `hx up`"))
+    names = [f"w{i}" for i in range(1, n + 1)]
+    names += [p.stem for p in sorted(repo.workers.glob("*.json")) if p.stem not in names
+              and pid_alive(read_json(p, {}).get("pid"))]
+    for slot in names:
+        w = slot_state(repo, slot)
+        busy = slot_busy(repo, slot)
+        st = w.get("status") if busy else "idle"
+        extra = f"{w.get('task')} · {w.get('model') or ''} · {w.get('account') or ''}" if busy else ""
+        print(f"  {slot:<4} {st:<9} {extra}")
+    print(f"\n{C['B']}tasks{C['0']}")
+    counts = {}
+    for t in repo.all():
+        counts[t["status"]] = counts.get(t["status"], 0) + 1
+    print("  " + ("  ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"))
+    print()
+    cmd_accounts(a, cfg)
+
+
+def cmd_accounts(a, cfg=None):
+    cfg = cfg or load_config()
+    st = acc_state_load()
+    print(f"{C['B']}accounts{C['0']}")
+    for name in cfg["accounts"]:
+        e = acc_entry(st, name)
+        authed = (acc_dir(name) / "authed").exists()
+        label = acc_label(name)
+        cds = [f"{f} until {datetime.datetime.fromtimestamp(u).strftime('%H:%M')}"
+               for f, u in e["cooldown"].items() if u > now()]
+        fams = " ".join(f"{k}:{v}" for k, v in sorted(e["by_family"].items()))
+        print(f"  {name:<6} {acc_kind(name):<12} {'✓ signed-in' if authed else '✗ not signed-in':<16} {label:<24} "
+              f"runs={e['runs']:<4} busy={len(e['inflight'])} {C['d']}{fams}{C['0']}"
+              + (f" {C['y']}cooldown: {', '.join(cds)}{C['0']}" if cds else ""))
+
+
+def cmd_models(a):
+    cfg = load_config()
+    avail = available_models(cfg, max_age=0 if a.refresh else 6 * 3600)
+    kinds = ready_kinds(cfg)
+
+    def show(m):
+        kind, mid = parse_model(m)
+        if kind not in kinds:
+            return f"{C['d']}{m} (no {kind} account){C['0']}"
+        if kind == "antigravity" and avail is not None and mid not in avail:
+            return f"{C['d']}{m} (not offered){C['0']}"
+        return m
+    for tier, models in cfg["tiers"].items():
+        shown = [show(m) for m in models]
+        print(f"  {tier:<7} → {' → '.join(shown)}")
+    fb = cfg.get("fallback_models", [])
+    if fb:
+        print(f"  {'fallback':<7} → {', '.join(fb)}  (only when every account is out of quota)")
+    print(f"\nedit {CONFIG_PATH} to change. Antigravity models: `hx agy-models` · other agents: <agent>:<model>")
+
+
+def cmd_agy_models(a):
+    cfg = load_config()
+    for name in cfg["accounts"]:
+        if acc_kind(name) == "antigravity" and (acc_dir(name) / "authed").exists():
+            replace_process([cfg["agy_path"], "models"], agy_env(cfg, name))
+    die("no signed-in account")
+
+
+# ───────────────────────────── auth ─────────────────────────────
+
+def save_accounts(names):
+    user = read_json(CONFIG_PATH, {})
+    user["accounts"] = list(names)
+    write_json(CONFIG_PATH, user)
+
+
+def next_acc_name(cfg):
+    i = 1
+    while f"acc{i}" in cfg["accounts"] or acc_dir(f"acc{i}").exists():
+        i += 1
+    return f"acc{i}"
+
+
+def ask(prompt, default=""):
+    try:
+        ans = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        die("cancelled")
+    return ans or default
+
+
+def auth_status(cfg):
+    for name in cfg["accounts"]:
+        ok = check_auth(cfg, name)
+        blocked = acc_dir(name) / "blocked"
+        state = (C['g'] + '✓ signed-in') if ok else (C['y'] + '⚠ blocked') if blocked.exists() \
+            else (C['r'] + '✗ not signed-in')
+        extra = f"  ({blocked.read_text().strip()} → hx auth test {name})" if blocked.exists() else ""
+        print(f"  {name:<6} {acc_kind(name):<12} {state}{C['0']} {acc_label(name)}{extra}")
+    if not cfg["accounts"]:
+        print("  no accounts — add one with `hx auth add`")
+
+
+def auth_login(cfg, name):
+    kind = acc_kind(name)
+    print(f"{C['B']}Signing in '{name}'{C['0']} · {AGENTS[kind]['title']} · {AGENTS[kind]['login']}")
+    print(f"{C['d']}sign-in is kept in {acc_dir(name)}{C['0']}")
+    agent_login(cfg, name)
+    print("\nverifying…")
+    if check_auth(cfg, name):
+        print(f"{C['g']}✓ {name} signed in — stored permanently, no re-login needed.{C['0']}")
+        return True
+    print(f"{C['y']}{name} is not signed in yet — run `hx auth login {name}` to try again{C['0']}")
+    return False
+
+
+def auth_test(cfg, name, model=None):
+    """A real tiny request: catches what a sign-in check can't (account verification, quota)."""
+    kind = acc_kind(name)
+    model = model or AGENT_TEST_MODEL.get(kind, "default")
+    full = model if parse_model(model)[0] == kind and ":" in model else (model if kind == "antigravity" else f"{kind}:{model}")
+    scratch = acc_dir(name) / "test"
+    scratch.mkdir(parents=True, exist_ok=True)
+    print(f"testing {name} ({kind}, {parse_model(full)[1]}) with a tiny request…")
+    try:
+        r = subprocess.run(agent_cmd(cfg, full, "Reply with exactly: OK", scratch), cwd=str(scratch),
+                           env=account_env(cfg, name), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=300)
+        rc, out = r.returncode, r.stdout + r.stderr
+    except subprocess.TimeoutExpired:
+        rc, out = 1, "timeout after 5 minutes"
+    kind_err = classify_error(cfg, rc, out)
+    if kind_err is None:
+        b = acc_dir(name) / "blocked"
+        if b.exists():
+            b.unlink()
+        check_auth(cfg, name)
+        print(f"{C['g']}✓ {name} works{C['0']}")
+        return True
+    print(out.strip()[-3000:])
+    if kind_err == "account":
+        block_account(name, "needs verification/sign-in")
+        print(f"\n{C['y']}→ finish the sign-in / verification shown above, then run `hx auth test {name}` again.{C['0']}")
+    else:
+        print(f"\n{C['y']}→ {kind_err} error (not an account problem){C['0']}")
+    return False
+
+
+def auth_add(cfg, a):
+    """Guided setup: pick the agent, install it if needed, sign in, test, and offer it to the tiers."""
+    tty = sys.stdin.isatty()
+    kinds = list(AGENTS)
+    kind = norm_kind(a.kind) if a.kind else None
+    if not kind:
+        if not tty:
+            die(f"--kind is required ({' | '.join(kinds)})")
+        print(f"{C['B']}Which agent is the new account for?{C['0']}")
+        for i, k in enumerate(kinds, 1):
+            have = sum(1 for x in cfg["accounts"] if acc_kind(x) == k)
+            inst = f"{C['g']}installed{C['0']}" if agent_installed(cfg, k) else f"{C['d']}not installed{C['0']}"
+            print(f"  {i}) {k:<12} {AGENTS[k]['title']:<22} {AGENTS[k]['login']:<38} {inst}"
+                  + (f"  · {have} account(s)" if have else ""))
+        ans = ""
+        while not ans:
+            ans = ask("number or name: ")
+        kind = kinds[int(ans) - 1] if ans.isdigit() and 1 <= int(ans) <= len(kinds) else norm_kind(ans)
+    if kind not in AGENTS:
+        die(f"unknown agent '{kind}' (have: {', '.join(kinds)})")
+    if not agent_installed(cfg, kind):
+        print(f"{AGENTS[kind]['title']} is not installed. Install command:\n  {AGENTS[kind]['install']}")
+        if tty and kind != "antigravity" and ask("install it now? [y/N] ").lower() in ("y", "yes"):
+            subprocess.call(AGENTS[kind]["install"], shell=True)
+        if not agent_installed(cfg, kind):
+            die(f"install {AGENTS[kind]['title']} first, then run `hx auth add --kind {kind}` again")
+    name = a.name or next_acc_name(cfg)
+    if name.isdigit():
+        name = f"acc{name}"
+    if name in cfg["accounts"]:
+        die(f"{name} already exists — `hx auth login {name}` signs it in again")
+    label = a.label if a.label is not None else (ask("label (e.g. the account's email, optional): ") if tty else "")
+    acc_dir(name).mkdir(parents=True, exist_ok=True)
+    (acc_dir(name) / "kind").write_text(kind)
+    if label:
+        (acc_dir(name) / "label").write_text(label)
+    save_accounts(cfg["accounts"] + [name])
+    cfg = load_config()
+    print(f"\n{C['g']}added {name}{C['0']} ({kind}{', ' + label if label else ''})\n")
+    if not auth_login(cfg, name):
+        return
+    auth_test(cfg, name)
+    suggest = AGENT_TIER_MODELS.get(kind, {})
+    if not suggest:
+        return  # Antigravity models are already in the tiers
+    tiers = cfg["tiers"]
+    picked = [x.strip() for x in a.tiers.split(",")] if a.tiers is not None else None
+    changed = False
+    for tier, m in suggest.items():
+        mid = f"{kind}:{m}"
+        if tier not in tiers or mid in tiers[tier]:
+            continue
+        if picked is None and tty:
+            use = ask(f"use {mid} in the {tier} tier (after the current models)? [Y/n] ").lower() not in ("n", "no")
+        else:
+            use = picked is not None and tier in picked
+        if use:
+            tiers[tier].append(mid)
+            changed = True
+    if changed:
+        user = read_json(CONFIG_PATH, {})
+        user["tiers"] = tiers
+        write_json(CONFIG_PATH, user)
+        print("tiers now:")
+        for k, v in tiers.items():
+            print(f"  {k:<7} → {' → '.join(v)}")
+        print(f"{C['d']}reorder them in {CONFIG_PATH} (earlier = preferred){C['0']}")
+
+
+def auth_logout(cfg, name):
+    kind = acc_kind(name)
+    env, b = account_env(cfg, name), agent_bin(cfg, kind)
+    if kind == "claude" and agent_installed(cfg, kind):
+        subprocess.call([b, "auth", "logout"], env=env)
+    elif kind == "codex" and agent_installed(cfg, kind):
+        subprocess.call([b, "logout"], env=env)
+    d = acc_home(name) / ".gemini" if kind == "antigravity" else acc_dir(name) / kind
+    if d.exists():
+        shutil.rmtree(d)
+    for m in ("authed", "blocked"):
+        if (acc_dir(name) / m).exists():
+            (acc_dir(name) / m).unlink()
+    print(f"{name} signed out")
+
+
+def trash(path):
+    """Move to the macOS Trash (or ~/.hx/removed elsewhere) instead of deleting."""
+    base = REAL_HOME / ".Trash" if MAC else HX_HOME / "removed"
+    base.mkdir(parents=True, exist_ok=True)
+    dst = base / f"hx-{path.name}-{datetime.datetime.now():%Y%m%d-%H%M%S}"
+    shutil.move(str(path), str(dst))
+    return dst
+
+
+def auth_remove(cfg, name):
+    if name not in cfg["accounts"]:
+        die(f"unknown account {name}")
+    if acc_entry(acc_state_load(), name)["inflight"]:
+        die(f"{name} is running a task right now — try again when it is idle")
+    save_accounts([x for x in cfg["accounts"] if x != name])
+    if acc_dir(name).exists():
+        dst = trash(acc_dir(name))
+        print(f"removed {name} (its sign-in folder is in {dst})")
+    with flock(ACC_LOCK):
+        st = acc_state_load()
+        st.pop(name, None)
+        write_json(ACC_STATE, st)
+    print("close the gap in the numbering with `hx auth renumber`")
+
+
+def auth_renumber(cfg):
+    """acc2, acc5 → acc1, acc2 (same order). Sign-ins move along with their folders."""
+    names = list(cfg["accounts"])
+    target = [f"acc{i}" for i in range(1, len(names) + 1)]
+    if names == target:
+        print("already numbered " + ", ".join(target))
+        return
+    for t in target:
+        if t not in names and acc_dir(t).exists():
+            die(f"{acc_dir(t)} exists but is not a configured account — move it away first")
+    with flock(ACC_LOCK):
+        st = acc_state_load()
+        busy = [x for x in names if acc_entry(st, x)["inflight"]]
+        if busy:
+            die(f"{', '.join(busy)} running a task right now — try again when idle")
+        for x in names:
+            if acc_dir(x).exists():
+                acc_dir(x).rename(acc_dir(f".renumber-{x}"))
+        for x, t in zip(names, target):
+            if acc_dir(f".renumber-{x}").exists():
+                acc_dir(f".renumber-{x}").rename(acc_dir(t))
+        write_json(ACC_STATE, {t: st[x] for x, t in zip(names, target) if x in st})
+        save_accounts(target)
+    for x, t in zip(names, target):
+        if x != t:
+            print(f"  {x} → {t}  {acc_label(t)}")
+            if acc_kind(t) == "claude" and MAC:
+                print(f"  {C['y']}{t}: Claude Code keys its keychain entry to the folder — run `hx auth login {t}`{C['0']}")
+
+
+def cmd_auth(a):
+    cfg = load_config()
+    ensure_global()
+    if a.action == "status":
+        return auth_status(cfg)
+    if a.action == "add":
+        return auth_add(cfg, a)
+    if a.action == "renumber":
+        return auth_renumber(cfg)
+    name = a.name
+    if not name:
+        die(f"usage: hx auth {a.action} <account>  (e.g. acc1)")
+    if name.isdigit():
+        name = f"acc{name}"
+    if a.action == "login":
+        if name not in cfg["accounts"]:
+            # new slot by name: same as `hx auth add --name`
+            a.name = name
+            return auth_add(cfg, a)
+        if a.label:
+            (acc_dir(name) / "label").write_text(a.label)
+        auth_login(cfg, name)
+    elif a.action == "test":
+        auth_test(cfg, name, a.model)
+    elif a.action == "logout":
+        auth_logout(cfg, name)
+    elif a.action == "remove":
+        auth_remove(cfg, name)
+
+
+# ───────────────────────────── herdr session ─────────────────────────────
+
+def cmd_leader(a):
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    prompt = LEADER_PROMPT.read_text() if LEADER_PROMPT.exists() else ""
+    prompt = prompt.replace("{{REPO}}", str(repo.root)).replace("{{WORKERS}}", str(cfg["workers"])).replace("{{TIERS}}", "\n".join(
+        f"- {k}: {', '.join(v)}" for k, v in cfg["tiers"].items()))
+    # via a file: long multi-line arguments don't survive Windows .cmd shims
+    pfile = repo.dir / "leader_prompt.md"
+    pfile.write_text(prompt, encoding="utf-8")
+    cmd = [cfg["claude_path"], "--model", cfg["leader_model"], "--name", "hx-leader",
+           "--append-system-prompt-file", str(pfile),
+           "--allowedTools", "Bash(hx:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*)"]
+    if cfg.get("leader_permission_mode"):
+        cmd += ["--permission-mode", cfg["leader_permission_mode"]]
+    # the leader runs under a known session id, so resuming never picks up another conversation in this repo
+    sid_file = repo.dir / "leader_session"
+    sid = sid_file.read_text().strip() if sid_file.exists() else ""
+    transcript = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(repo.root)) / f"{sid}.jsonl"
+    if a.continue_last and sid and transcript.exists():
+        cmd += ["--resume", sid]
+    else:
+        sid = str(uuid.uuid4())
+        sid_file.write_text(sid)
+        cmd += ["--session-id", sid]
+    cmd += a.claude_args or []
+    if a.goal_file:
+        a.goal = Path(a.goal_file).read_text(encoding="utf-8").strip()
+    if a.goal:
+        if WIN:  # sent as the first chat message once Claude is up (see deliver_leader)
+            deliver_leader(repo, a.goal)
+        else:
+            cmd.append(a.goal)
+    os.chdir(repo.root)
+    replace_process(cmd)
+
+
+def pane_cmd(repo, args):
+    """Shell line that runs `hx <args>` in a pane at the repo root (zsh on macOS, PowerShell on Windows)."""
+    if WIN:
+        return f"Set-Location -LiteralPath '{repo.root}'; hx {args}"
+    return f"cd {shlex.quote(str(repo.root))} && {shlex.quote(str(Path(__file__).resolve()))} {args}"
+
+
+def ws_label(repo):
+    return f"hx · {repo.root.name}"
+
+
+def find_hx_workspaces(repo):
+    """herdr workspaces labelled `hx · <repo>` → [{id, label, panes: {pane label: pane_id}}]."""
+    res, _ = herdr("workspace", "list")
+    found = []
+    for w in (res or {}).get("workspaces", []):
+        if w.get("label") != ws_label(repo):
+            continue
+        pres, _ = herdr("pane", "list", "--workspace", w["workspace_id"])
+        panes = {p["label"]: p["pane_id"] for p in (pres or {}).get("panes", []) if p.get("label")}
+        found.append({"id": w["workspace_id"], "panes": panes})
+    return found
+
+
+def legacy_cmux_close(sess, repo):
+    """Sessions written before the move to herdr point at a cmux workspace. Close it only if it is still
+    this repo's hx workspace (short cmux refs get reused)."""
+    if sess.get("mux") == "herdr" or not sess.get("workspace"):
+        return False
+    if shutil.which("cmux"):
+        env = dict(os.environ, CMUX_QUIET="1")
+        r = run(["cmux", "tree", "--workspace", sess["workspace"]], check=False, env=env)
+        if r.returncode == 0 and f'"hx · {repo.root.name}"' in (r.stdout or ""):
+            run(["cmux", "close-workspace", "--workspace", sess["workspace"]], check=False, env=env)
+    return True
+
+
+def attach_hint(cfg):
+    if os.environ.get("HERDR_ENV") == "1":
+        return
+    s = os.environ.get("HERDR_SESSION") or cfg.get("herdr_session")
+    print(f"  attach: {C['B']}herdr{(' --session ' + s) if s else ''}{C['0']}  (detach with ctrl+b then d)")
+
+
+def reattach(a, cfg, repo, found):
+    """Reuse the existing hx workspace (herdr keeps it while its server runs): restart only what is missing."""
+    sess = read_json(repo.session, {})
+    ws = next((w for w in found if w["id"] == sess.get("workspace")), found[0])
+    if len(found) > 1:
+        others = ", ".join(w["id"] for w in found if w is not ws)
+        print(f"{C['y']}warning: more than one '{ws_label(repo)}' workspace ({others} too) — using {ws['id']}; "
+              f"close the others{C['0']}")
+    new = {"mux": "herdr", "workspace": ws["id"], "leader_pane": None, "repo": str(repo.root),
+           "slots": a.workers or sess.get("slots") or cfg["workers"]}
+    actions = []
+    for title, pane in sorted(ws["panes"].items()):
+        procs = pane_procs(pane)
+        if title == "leader":
+            new["leader_pane"] = pane
+            if a.no_leader:
+                actions.append("leader: skipped (--no-leader)")
+            elif re.search(r"(^|/)claude\b", procs, re.M):
+                if a.goal:
+                    deliver_leader(repo, a.goal)
+                    actions.append("leader: sent new goal")
+                else:
+                    actions.append("leader: running")
+            else:
+                if a.goal:
+                    (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
+                    pane_run(pane, pane_cmd(repo, "leader --goal-file .hx/goal.txt"))
+                    actions.append("leader: restarted with goal")
+                else:
+                    pane_run(pane, pane_cmd(repo, "leader --continue-last"))
+                    actions.append("leader: restarted (resumes its own conversation)")
+        elif re.fullmatch(r"w\d+", title):
+            # worker panes from before tasks moved into sub-workspaces: they would compete with the dispatcher
+            herdr("pane", "close", pane)
+            actions.append(f"{title}: closed old worker pane (tasks now open as sub-workspaces)")
+    write_json(repo.session, new)
+    actions.append("dispatcher: " + ("started" if start_dispatcher(repo) else "running"))
+    print(f"{C['g']}hx up{C['0']}: reusing herdr workspace {ws['id']} ({ws_label(repo)}) · {new['slots']} worker slots")
+    for x in actions:
+        print(f"  {x}")
+    attach_hint(cfg)
+
+
+def cmd_up(a):
+    cfg = load_config()
+    ensure_global()
+    repo = find_repo(a.repo)
+    started = ensure_herdr_server()
+    authed = [n for n in cfg["accounts"] if (acc_dir(n) / "authed").exists()]
+    if not authed:
+        print(f"{C['y']}warning: no signed-in worker account — run `hx auth add`{C['0']}")
+    elif len(authed) < len(cfg["accounts"]):
+        print(f"{C['y']}warning: only {', '.join(authed)} signed in{C['0']}")
+    if repo.mode == "team":
+        ok, why = gh_ok(repo)
+        if not ok:
+            print(f"{C['y']}warning: team mode needs GitHub ({why}). Use `hx mode solo` for local-only.{C['0']}")
+    old = read_json(repo.session, {})
+    if old and legacy_cmux_close(old, repo):
+        repo.session.unlink()
+    n = a.workers or cfg["workers"]
+    found = find_hx_workspaces(repo)
+    if found and not a.force:
+        return reattach(a, cfg, repo, found)
+    res, err = herdr("workspace", "create", "--cwd", str(repo.root), "--label", ws_label(repo), "--focus")
+    if not res:
+        die(f"could not create herdr workspace: {err}")
+    ws, leader = res["workspace"]["workspace_id"], res["root_pane"]["pane_id"]
+    herdr("pane", "rename", leader, "leader")
+    sess = {"mux": "herdr", "workspace": ws, "leader_pane": leader, "repo": str(repo.root), "slots": n}
+    write_json(repo.session, sess)  # before the leader starts, so early notifications find it
+    if not a.no_leader:
+        # with a goal: new leader conversation; without: resume the leader's own conversation if there is one
+        goal = " --continue-last"
+        if a.goal:
+            # long/non-ASCII goals go through a file instead of the command line
+            (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
+            goal = " --goal-file .hx/goal.txt"
+        pane_run(leader, pane_cmd(repo, f"leader{goal}"))
+    # task workspaces of an earlier session point at workspaces that are gone
+    if task_ws_path(repo).exists():
+        task_ws_path(repo).unlink()
+    stop_dispatcher(repo)
+    time.sleep(0.5)
+    start_dispatcher(repo)
+    print(f"{C['g']}hx up{C['0']}: herdr workspace {ws} ({ws_label(repo)}) · leader + {n} worker slots · repo {repo.root}")
+    print("  tasks open as sub-workspaces under the leader while they run")
+    if started:
+        print("  started a herdr server in the background")
+    attach_hint(cfg)
+
+
+def cmd_down(a):
+    repo = find_repo(a.repo)
+    sess = read_json(repo.session, {})
+    pid = stop_dispatcher(repo)
+    if not sess.get("workspace"):
+        if pid:
+            print("dispatcher stopped")
+            return
+        die("no session")
+    if not legacy_cmux_close(sess, repo):
+        # --group: the task sub-workspaces close with it; their runs go back to the queue
+        herdr("workspace", "close", sess["workspace"], "--group")
+    repo.session.unlink()
+    if task_ws_path(repo).exists():
+        task_ws_path(repo).unlink()
+    print("session closed (tasks and worktrees kept; running tasks go back to the queue)")
+
+
+def cmd_peek(a):
+    repo = find_repo(a.repo)
+    sess = read_json(repo.session, {})
+    name = a.name
+    if name == "leader":
+        p = sess.get("leader_pane")
+    else:
+        if re.fullmatch(r"w\d+", name):
+            name = slot_state(repo, name).get("task") or ""
+            if not name:
+                die(f"{a.name} is idle")
+        p = live_task_ws(repo, norm_tid(name))[1]
+        if not p:
+            die(f"{norm_tid(name)} has no open workspace — see `hx log {norm_tid(name)}`")
+    if not p:
+        die(f"unknown pane {a.name}")
+    r = herdr_run("pane", "read", p, "--source", "recent-unwrapped", "--lines", str(a.lines))
+    print(r.stdout if r else "")
+
+
+def cmd_machines(a):
+    cfg = load_config()
+    me = this_machine(cfg)
+    for k, m in cfg.get("machines", {}).items():
+        tag = f"{C['g']}(this machine){C['0']}" if k == me else f"ssh {m.get('ssh')}"
+        print(f"  {k:<6} {m.get('os', ''):<8} {tag:<24} repos: {m.get('repos_root', '~')}")
+    if a.push:
+        # copy this machine's hx (code, leader prompt, README) to the others; their workers restart on idle
+        for k, m in cfg.get("machines", {}).items():
+            if k == me:
+                continue
+            r1 = run(["scp", "-q", "-o", "BatchMode=yes", str(Path(__file__).resolve()), f"{m['ssh']}:.hx/src/hx.py"],
+                     check=False)
+            r2 = run(["scp", "-q", "-o", "BatchMode=yes", str(LEADER_PROMPT), str(SRC_DIR / "README.md"),
+                      f"{m['ssh']}:.hx/"], check=False)
+            ok = r1.returncode == 0 and r2.returncode == 0
+            print(f"  push → {k}: " + (f"{C['g']}ok{C['0']}" if ok else f"{C['r']}failed{C['0']} {r1.stdout}{r2.stdout}"))
+        return
+    print("\nrun anything there: hx --on <machine> up \"goal\" | status | down | peek w1 …")
+    print("copy this hx to the other machines: hx machines --push")
+
+
+def cmd_init(a):
+    ensure_global()
+    repo = find_repo(a.repo)
+    print(f"initialized {repo.dir} (git-excluded). global config: {CONFIG_PATH}")
+
+
+# ───────────────────────────── cli ─────────────────────────────
+
+def this_machine(cfg):
+    if cfg.get("machine"):
+        return cfg["machine"]
+    me = "windows" if WIN else "mac" if MAC else "linux"
+    return next((k for k, m in cfg.get("machines", {}).items() if m.get("os") == me), "")
+
+
+def strip_opts(argv, names):
+    """Drop global options (with their value) from argv."""
+    out, skip = [], False
+    for i, x in enumerate(argv):
+        if skip:
+            skip = False
+            continue
+        if x in names:
+            skip = True
+            continue
+        if any(x.startswith(n + "=") for n in names if n.startswith("--")):
+            continue
+        out.append(x)
+    return out
+
+
+def run_remote(cfg, name, a, argv):
+    """Run this hx command on another machine over SSH, in the same-named repo under its repos_root."""
+    import base64
+    m = cfg.get("machines", {}).get(name)
+    if not m:
+        die(f"unknown machine '{name}' — known: {', '.join(cfg.get('machines', {}))}")
+    win = m.get("os") == "windows"
+    args = strip_opts(argv, ("--on",))
+    if not a.repo:
+        here = Path(os.getcwd()).resolve()
+        top = run(["git", "-C", str(here), "rev-parse", "--show-toplevel"], check=False)
+        if top.returncode == 0:
+            here = Path(top.stdout.strip())
+        local_root = None
+        mine = cfg.get("machines", {}).get(this_machine(cfg), {})
+        if mine.get("repos_root"):
+            local_root = Path(mine["repos_root"]).expanduser().resolve()
+        try:
+            rel = here.relative_to(local_root).parts if local_root else (here.name,)
+        except ValueError:
+            rel = (here.name,)
+        root = m.get("repos_root") or "~"
+        remote_repo = str((PureWindowsPath(root) if win else PurePosixPath(root)).joinpath(*rel))
+        args = ["-C", remote_repo, *args]
+    # base64 keeps quotes, spaces and Korean intact through ssh + cmd.exe / sh
+    blob = base64.b64encode(json.dumps(args, ensure_ascii=False).encode()).decode()
+    if win:
+        remote = f"hx --argv64 {blob}"
+    else:
+        remote = f'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" hx --argv64 {blob}'
+    ssh = ["ssh"] + (["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []) + [m["ssh"], remote]
+    rc = subprocess.call(ssh)
+    if rc == 0 and a.cmd == "up":
+        print(f"  view from here: {C['B']}herdr --remote {m['ssh']}{C['0']}")
+    sys.exit(rc)
+
+
+def main():
+    if WIN and not sys.flags.utf8_mode:  # git/agy/herdr talk UTF-8; the console code page may not
+        sys.exit(subprocess.call([sys.executable, "-X", "utf8", os.path.abspath(__file__), *sys.argv[1:]]))
+    if WIN:
+        os.system("")  # enable ANSI colours in the classic console
+    if len(sys.argv) == 3 and sys.argv[1] == "--argv64":
+        import base64
+        sys.argv = [sys.argv[0], *json.loads(base64.b64decode(sys.argv[2]).decode())]
+    ap = argparse.ArgumentParser(prog="hx", description="leader/worker agent harness on herdr")
+    ap.add_argument("-C", "--repo", help="repository path (default: cwd)")
+    ap.add_argument("--on", metavar="MACHINE", help="run the command on another machine (config: machines)")
+    sp = ap.add_subparsers(dest="cmd", metavar="command")
+
+    def add(name, fn, help_, aliases=()):
+        p = sp.add_parser(name, help=help_, aliases=list(aliases))
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("auth", cmd_auth, "worker accounts: add | status | login | test | logout | remove | renumber")
+    p.add_argument("action", choices=["add", "status", "login", "test", "logout", "remove", "renumber"])
+    p.add_argument("name", nargs="?", help="account (acc1 …); `add` picks the next free one")
+    p.add_argument("--kind", help="agent for `add`: " + " | ".join(AGENTS))
+    p.add_argument("--label", help="note, e.g. the email of this account")
+    p.add_argument("--tiers", help="`add`: tiers to use the new agent in, e.g. hard,normal ('' = none)")
+    p.add_argument("--model", help="model for `auth test`")
+
+    add("accounts", lambda a: cmd_accounts(a), "account usage / balancing stats")
+    p = add("models", cmd_models, "show tier → model priority")
+    p.add_argument("--refresh", action="store_true", help="re-read the model list from agy now")
+    add("agy-models", cmd_agy_models, "list models available in Antigravity")
+    add("init", cmd_init, "set up .hx in the current repo")
+    p = add("machines", cmd_machines, "machines reachable with --on")
+    p.add_argument("--push", action="store_true", help="copy hx code + leader prompt to the other machines")
+
+    p = add("up", cmd_up, "open the leader in herdr + start the task dispatcher  (hx up \"goal\")")
+    p.add_argument("goal", nargs="?", help="initial goal for the leader to run autonomously")
+    p.add_argument("--workers", type=int, help="worker slots (parallel tasks) for this session")
+    p.add_argument("--no-leader", action="store_true")
+    p.add_argument("--force", action="store_true", help="always open a new workspace")
+    add("down", cmd_down, "close the leader + task workspaces, stop the dispatcher")
+    p = add("peek", cmd_peek, "print a screen: leader | T-005 | w1 (its current task)")
+    p.add_argument("name")
+    p.add_argument("--lines", type=int, default=40)
+
+    p = add("leader", cmd_leader, "run the leader (Claude Opus) here")
+    p.add_argument("--goal")
+    p.add_argument("--goal-file")
+    p.add_argument("--continue-last", action="store_true", help="resume the previous leader conversation")
+    p.add_argument("claude_args", nargs=argparse.REMAINDER)
+    p = add("worker", cmd_worker, "headless worker loop in this terminal (instead of the dispatcher)")
+    p.add_argument("name")
+    add("dispatch", cmd_dispatch, "task dispatcher (hx up starts it in the background)")
+    p = add("run", cmd_run, "run one claimed task (the dispatcher starts this in the task's workspace)")
+    p.add_argument("id")
+    p.add_argument("--slot", required=True)
+
+    p = add("epic", cmd_epic, "long-term plan issues: new|ls|show")
+    p.add_argument("action", choices=["new", "ls", "show"])
+    p.add_argument("title", nargs="?")
+    p.add_argument("-s", "--spec", help="plan text")
+    p.add_argument("-f", "--spec-file", help="plan from file ('-' = stdin)")
+
+    p = add("new", cmd_new, "create a task (+ GitHub sub-issue)", aliases=["task"])
+    p.add_argument("title", nargs="?")
+    p.add_argument("-e", "--epic", type=int, help="parent epic issue number")
+    p.add_argument("-i", "--issue", type=int, help="use an existing GitHub issue as the task")
+    p.add_argument("--backlog", action="store_true", help="create but don't start (hx start later)")
+    p.add_argument("--no-issue", action="store_true", help="don't create a GitHub issue")
+    p.add_argument("-t", "--tier", default="normal", help="hard | normal | easy")
+    p.add_argument("-m", "--model", help="explicit model, overrides the tier (agy ID or <agent>:<model>)")
+    p.add_argument("-w", "--worker", help="pin to a worker (w1..)")
+    p.add_argument("-s", "--spec", help="task description text")
+    p.add_argument("-f", "--spec-file", help="read description from file ('-' = stdin)")
+    p.add_argument("-a", "--after", nargs="+", help="depends on tasks (must be merged first)")
+    p.add_argument("-b", "--base", help="base branch (default: current)")
+    p.add_argument("-p", "--priority", type=int, default=0)
+
+    p = add("start", cmd_start, "move backlog tasks to the queue")
+    p.add_argument("ids", nargs="+")
+    p = add("mode", cmd_mode, "show/set approve mode: team (PR) | solo (direct merge)")
+    p.add_argument("value", nargs="?", choices=["team", "solo"])
+    add("sync", cmd_sync, "check GitHub for merged PRs now")
+
+    p = add("ls", cmd_ls, "list tasks", aliases=["list"])
+    p.add_argument("--all", action="store_true")
+    p = add("show", cmd_show, "task details + latest worker report")
+    p.add_argument("id")
+    p.add_argument("--all", action="store_true", help="show every attempt's report")
+    p.add_argument("--lines", type=int, default=60)
+    p = add("diff", cmd_diff, "git diff of a task branch vs base")
+    p.add_argument("id")
+    p.add_argument("--stat", action="store_true")
+    p = add("log", cmd_log, "raw worker log for a task")
+    p.add_argument("id")
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("-n", "--lines", type=int, default=120)
+    p = add("approve", cmd_approve, "team: open PR · solo: merge into base", aliases=["merge"])
+    p.add_argument("id")
+    p.add_argument("-m", "--message")
+    p.add_argument("--keep", action="store_true", help="keep worktree/branch")
+    p.add_argument("--no-push", action="store_true", help="skip auto_push for this merge")
+    p.add_argument("--force", action="store_true")
+    p = add("reject", cmd_reject, "send a task back with feedback")
+    p.add_argument("id")
+    p.add_argument("feedback", nargs="?")
+    p.add_argument("--file")
+    p.add_argument("-t", "--tier", help="escalate/de-escalate tier for the revision")
+    p.add_argument("-m", "--model", help="use this model for the revision")
+    p.add_argument("-w", "--worker")
+    p.add_argument("--force", action="store_true")
+    p = add("retry", cmd_retry, "re-queue a failed task")
+    p.add_argument("id")
+    p.add_argument("-t", "--tier")
+    p.add_argument("-m", "--model")
+    p = add("cancel", cmd_cancel, "cancel a task (kills it if running)")
+    p.add_argument("id")
+    p.add_argument("--clean", action="store_true", help="also delete worktree + branch")
+    p = add("wait", cmd_wait, "block until tasks finish (leader uses this)")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--any", action="store_true", help="return when any one is done / any review is ready")
+    p.add_argument("--timeout", type=int, default=0, help="seconds")
+    add("status", cmd_status, "workers, tasks and accounts overview", aliases=["st"])
+
+    argv = sys.argv[1:]
+    a = ap.parse_args()
+    if not getattr(a, "fn", None):
+        ap.print_help()
+        return
+    if a.on:
+        cfg = load_config()
+        if a.on != this_machine(cfg):
+            return run_remote(cfg, a.on, a, argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

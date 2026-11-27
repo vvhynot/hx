@@ -1,0 +1,146 @@
+# hx
+
+[herdr](https://herdr.dev) 위에서 **리더(Claude Code · Opus) 1명 + 워커 여러 명**으로 코딩 작업을 자동으로 돌리는 하네스.
+리더가 계획을 세워 이슈로 올리고, 워커가 태스크별 git 워크트리에서 작업하고, 리더가 리뷰해서 승인(PR/머지)하거나 반려한다.
+워커는 Antigravity(agy), Claude Code, Codex, OpenCode, pi 중 어떤 에이전트 계정으로든 돌 수 있다.
+
+## 1. 설치 (컴퓨터마다 한 번)
+필요한 것: Python 3.9+, git, [herdr](https://herdr.dev), [Claude Code](https://claude.ai/code)(리더), `gh`(팀 모드), 워커로 쓸 에이전트 CLI.
+
+```bash
+git clone https://github.com/<you>/hx ~/Developer/hx
+~/Developer/hx/install.sh          # ~/.local/bin/hx 링크 + ~/.hx 준비 (Windows: install.ps1)
+brew install herdr gh              # macOS
+gh auth login
+```
+업데이트는 `git -C ~/Developer/hx pull` 이면 끝 (돌고 있는 배정기는 쉬는 틈에 새 코드로 재시작한다).
+
+## 2. 워커 계정 추가
+```bash
+hx auth add            # 에이전트 고르기 → (없으면 설치 안내) → 로그인 → 테스트 → 등급(tier)에 넣을지 선택
+hx auth status         # 계정별 에이전트와 로그인 상태
+```
+```
+Which agent is the new account for?
+  1) antigravity  Antigravity CLI (agy)  Google account
+  2) claude       Claude Code            Claude Pro/Max subscription or Console
+  3) codex        OpenAI Codex CLI       ChatGPT account or API key
+  4) opencode     OpenCode               any provider (Anthropic, OpenAI, ...)
+  5) pi           pi coding agent        subscription OAuth or API key (/login)
+```
+- 한 번 로그인하면 계속 유지된다. 계정마다 로그인 정보가 `~/.hx/accounts/accN/`에 따로 저장돼서 같은 서비스 계정 여러 개를 같이 쓸 수 있다.
+- 비대화형: `hx auth add --kind claude --label me@example.com --tiers hard,normal`
+- 기타: `hx auth login acc2`(다시 로그인) · `hx auth test acc2`(실제 요청 테스트) · `hx auth logout acc2` · `hx auth remove acc2`(휴지통으로) · `hx auth renumber`(acc2, acc3 → acc1, acc2로 당기기)
+
+## 3. 평소 사용 흐름
+```bash
+cd ~/내프로젝트               # git 저장소, GitHub 리모트 origin 필요 (팀 모드)
+hx up "하고 싶은 일"          # herdr에 리더가 뜨고 알아서 진행
+herdr                         # 화면 보기 (빠져나오기: ctrl+b 다음 d — 팀은 계속 돌아감)
+```
+herdr 사이드바:
+```
+▾ hx · 내프로젝트            ← 리더 (Claude Opus)
+   ├ T-005 · w1 · 4-hydrogen-high   ← 태스크마다 하위 워크스페이스 (그 태스크의 워크트리)
+   ├ T-006 · w2 · opus-4-6-thinking
+   └ T-004 · review
+```
+- `hx up`은 리더와 백그라운드 **배정기**(`hx dispatch`)를 띄운다. 배정기가 대기 중인 태스크를 워커 슬롯(w1..wN)에 나눠 주고, 태스크마다 리더 아래 하위 워크스페이스를 열어 그 안에서 에이전트를 돌린다.
+- 하위 워크스페이스는 태스크가 머지/취소되면 닫힌다. 반려되면 같은 워크스페이스에서 다시 작업한다.
+- 목표를 주면 리더가 새 대화로 시작하고, 목표 없이 `hx up`만 하면 리더가 **자기 이전 대화**를 이어서 연다.
+- 동시 작업 수는 config의 `workers` (이번 세션만 바꾸려면 `hx up --workers 2`).
+
+이후 사용자가 할 일은 두 가지뿐이다.
+1. **리더 창에서 대화**: 방향을 바꾸거나, 질문에 답하거나, 추가 요청을 한다.
+2. **GitHub에서 PR 머지** (팀 모드): PR이 머지되면 그걸 기다리던 다음 작업이 자동으로 시작된다. (5분마다 확인, 바로 확인은 `hx sync`)
+
+재부팅 등으로 창이 비었으면 다시 `hx up`. 같은 저장소의 hx 워크스페이스가 있으면 재사용하고 꺼진 것만 다시 띄운다.
+끝낼 때는 `hx down` — 하위 워크스페이스까지 닫히고, 돌던 태스크는 대기열로 돌아갔다가 다음 `hx up`에서 이어진다.
+
+## 4. 자동으로 진행되는 것
+```
+목표 → 리더(Opus)가 장기 계획을 세워 에픽 이슈 작성
+     → 세부 작업을 하위 이슈로 작성 (지금 할 일은 대기열, 나중 일은 backlog)
+     → 배정기가 워커 슬롯에 배정 → 태스크별 하위 워크스페이스에서 에이전트가 작업
+     → 리더가 diff를 보고 테스트를 돌려서 리뷰
+        ├ 부족함 → 반려 + 피드백 (필요하면 난이도를 올려서 재작업)
+        └ 통과   → 팀 모드: PR 생성 / 솔로 모드: 바로 머지 + push
+```
+
+## 5. 모드 (저장소별로 저장됨)
+```bash
+hx mode          # 현재 모드 보기
+hx mode team     # 기본값: 승인하면 PR 생성, 머지는 사용자가
+hx mode solo     # 승인하면 바로 main에 머지 + push + 이슈 닫기 (GitHub 없어도 됨)
+```
+
+## 6. 상황 보기
+| 명령 | 내용 |
+|---|---|
+| `hx status` | 배정기, 워커 슬롯, 태스크 현황, 계정 사용량 |
+| `hx ls` / `hx ls --all` | 태스크 목록 (`--all`은 끝난 것까지) |
+| `hx epic show` | 에픽별 하위 태스크 진행 상황 |
+| `hx show T-003` | 스펙, 반려 이력, 워커 보고서 |
+| `hx diff T-003` | 변경 내용 |
+| `hx log T-003 -f` | 워커 로그를 실시간으로 보기 |
+| `hx peek T-003` / `hx peek w2` / `hx peek leader` | 화면 엿보기 (herdr에 붙지 않고) |
+| `hx accounts` | 계정별 사용량과 쿨다운 상태 |
+| `hx models --refresh` | 등급별 모델 순서와 지금 쓸 수 있는지 |
+
+## 7. 직접 개입할 때 (평소엔 리더가 함)
+```bash
+hx new "제목" -t hard|normal|easy [-m 모델] [-e 에픽번호] [-a T-001] [--backlog] -s "설명"
+hx new -i 34 -t normal             # 이미 있는 GitHub 이슈 #34를 태스크로
+hx start T-005                     # backlog를 대기열로
+hx approve T-003                   # 승인 (팀: PR / 솔로: 머지)
+hx reject T-003 "고칠 점" -t hard  # 반려 + 난이도 올리기
+hx retry T-003 / hx cancel T-003 --clean
+hx sync                            # PR 머지 여부 바로 확인
+```
+
+## 8. 모델 규칙 (`~/.hx/config.json`의 `tiers`)
+앞 모델의 쿼터가 **모든 계정에서** 떨어지면 다음 모델로 넘어간다. 그 에이전트 계정이 없거나 agy가 제공하지 않는 모델은 건너뛴다.
+
+| 난이도 | 기본 순서 |
+|---|---|
+| hard | Gemini 4 Neon (열리면) → Gemini 4 Argon (열리면) → Claude Opus 4.6 → Claude Sonnet 4.6 → Gemini 4 Hydrogen XHigh |
+| normal | Gemini 4 Hydrogen High → Gemini 3.8 Flash High → Claude Sonnet 4.6 |
+| easy | Gemini 4 Hydrogen Low → Gemini 3.8 Flash Low |
+
+- 모두 막히면 비상용 `fallback_models`(Sonnet → Flash High → GPT-OSS). GPT-OSS는 마지막에만.
+- 모델 이름: 그냥 쓰면 Antigravity 모델, 다른 에이전트는 `에이전트:모델` — `claude:opus`, `claude:sonnet`, `codex:default`,
+  `opencode:anthropic/claude-sonnet-4-6`, `pi:default` (`default` = 그 CLI의 기본 모델). Claude Code 계정의 `opus`/`sonnet`은 항상 최신 모델로 연결된다.
+- `hx auth add`로 Claude/Codex 등 계정을 추가하면 어느 등급에 넣을지 물어본다 (맨 뒤에 추가 — 순서는 config에서 바꾼다).
+- 계정은 **지금 실행 중인 작업 수 → 모델 계열별 사용량 → 총 사용량** 순으로 적게 쓴 쪽을 골라서 고르게 쓴다.
+- 쿼터가 떨어지면 그 계정의 해당 모델 계열만 30분 쉬고, 다른 계정으로 바로 넘어간다. 서버가 바쁘면(503) 잠시 뒤 재시도한다.
+
+## 9. 문제가 생겼을 때
+| 증상 | 해결 |
+|---|---|
+| `hx auth status`에 `⚠ blocked` | `hx auth test accN` → 출력된 링크/안내대로 계정 인증 → 다시 실행 |
+| 태스크가 `failed` | `hx show T-00X`로 원인 확인 후 `hx retry` |
+| PR이 머지됐는데 다음 작업이 안 움직임 | `hx sync` |
+| `hx status`에 dispatcher not running | `hx up` (리더는 그대로 두고 배정기만 다시 띄운다) |
+| 배정기 기록 | `<저장소>/.hx/logs/dispatch.log` |
+
+## 10. 파일 위치
+- 코드: 이 저장소 (`hx.py`, 리더 지침 `leader.md`). `~/.local/bin/hx`가 `hx.py`를 가리킨다.
+- 설정: `~/.hx/config.json` — 처음 실행 때 만들어진다. 예시는 [`config.example.json`](config.example.json).
+- 리더 지침을 이 컴퓨터에서만 바꾸려면 `~/.hx/leader.md`를 만들면 그게 우선한다.
+- 계정 로그인: `~/.hx/accounts/accN/` (**절대 저장소에 넣지 말 것**) · 사용량: `~/.hx/state/`
+- 저장소별 상태: `<저장소>/.hx/` (git에서 자동 제외)
+- 잠자기 방지: 배정기가 떠 있는 동안 맥이 잠들지 않음 (`caffeinate`). 끄려면 `"prevent_sleep": false`.
+- 리더에게 가는 `[hx]` 알림: 리더가 승인 대화상자에 멈춰 있으면 `.hx/leader_queue.json`에 쌓였다가 풀리면 전달된다.
+- herdr 세션: 기본 세션을 쓴다. 따로 쓰려면 `"herdr_session": "hx"` → 보기는 `herdr --session hx`.
+
+## 11. 여러 컴퓨터 (`--on`)
+config의 `machines`에 SSH로 닿는 컴퓨터를 적어 두면 어느 쪽에서든 다른 컴퓨터에 팀을 띄우고 조작한다.
+```bash
+hx machines                          # 목록
+hx --on win up "목표"                # 지금 폴더와 같은 이름의 저장소를 그 컴퓨터의 repos_root 아래에서 실행
+hx --on mac status
+herdr --remote <ssh 호스트>          # 그 컴퓨터의 팀 화면 보기
+hx machines --push                   # git 없이 코드를 복사하고 싶을 때 (보통은 각 컴퓨터에서 git pull)
+```
+- 각 컴퓨터는 자기 계정 로그인, 설정, 사용량 기록을 따로 가진다. 저장소는 양쪽에 각각 클론돼 있어야 한다.
+- macOS의 herdr 서버는 Mac에서 직접 켜 두는 게 좋다. SSH로 켜면 키체인에 저장된 로그인이 그 서버의 워커에서 안 될 수 있다.

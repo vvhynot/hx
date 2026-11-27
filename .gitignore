@@ -1,0 +1,9 @@
+# never commit sign-ins, usage state or per-repo task data
+accounts/
+state/
+.hx/
+*.keychain-db
+config.json
+__pycache__/
+*.pyc
+.DS_Store
