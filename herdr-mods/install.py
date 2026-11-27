@@ -73,6 +73,11 @@ def main():
     stack = find(d, "panel-body")
     if stack is not None and "usage" not in [c.get("id") for c in stack["children"]]:
         stack["children"].append({"id": "usage", "type": "block", "content": {"mod": "hx-usage"}})
+    if stack is not None:
+        stack["active"] = "usage"
+        panel = find(d, "panel")
+        if panel is not None:
+            panel.pop("hidden", None)  # the stock layout starts with the right panel hidden
     with open(layout, "w", encoding="utf-8", newline="\n") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
     print("layout", layout)

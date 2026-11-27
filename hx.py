@@ -2749,23 +2749,31 @@ def leader_usage(repo):
     return out
 
 
+USAGE_FRESH = False  # `hx accounts --json --fresh`: skip the 60s cache
+
+
 def claude_usage(name):
-    """5h / weekly utilization of a Claude account, the same numbers Claude Code's /usage shows (cached 60s)."""
-    cache = acc_dir(name) / "usage.json"
+    """5h / weekly utilization of a Claude account, the same numbers Claude Code's /usage shows (cached 60s).
+    name=None: the login the leader itself runs under (the default ~/.claude, no CLAUDE_CONFIG_DIR)."""
+    cache = (acc_dir(name) / "usage.json") if name else (ACC_STATE.parent / "leader-usage.json")
     c = read_json(cache, {})
-    if now() - c.get("at", 0) < 60:
+    if not USAGE_FRESH and now() - c.get("at", 0) < 60:
         return c.get("data")
     try:
-        cfgdir = acc_dir(name) / "claude"
+        cfgdir = (acc_dir(name) / "claude") if name else Path.home() / ".claude"
         if MAC:  # Claude Code keeps it in the login keychain, keyed by a hash of CLAUDE_CONFIG_DIR
-            svc = "Claude Code-credentials-" + hashlib.sha256(str(cfgdir).encode()).hexdigest()[:8]
+            svc = ("Claude Code-credentials-" + hashlib.sha256(str(cfgdir).encode()).hexdigest()[:8]) if name \
+                else "Claude Code-credentials"
             r = subprocess.run(["security", "find-generic-password", "-s", svc, "-w"], capture_output=True, text=True, timeout=10)
             if r.returncode or not r.stdout.strip():
                 return c.get("data")
             cred = json.loads(r.stdout.strip())["claudeAiOauth"]
         else:
             cred = json.loads((cfgdir / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
-        hdr ="\n".join([f"Authorization: Bearer {cred['accessToken']}", "anthropic-beta: oauth-2025-04-20",
+        if cred.get("expiresAt", 0) / 1000 < now():  # Claude Code renews it the next time that account runs
+            old = c.get("data")
+            return dict(old, stale=True) if old and "h5" in old else {"plan": cred.get("subscriptionType"), "error": "token expired"}
+        hdr = "\n".join([f"Authorization: Bearer {cred['accessToken']}", "anthropic-beta: oauth-2025-04-20",
                          "User-Agent: claude-code/2", ""])
         r = subprocess.run(["curl", "-sS", "-m", "15", "-H", "@-", "https://api.anthropic.com/api/oauth/usage"],
                            input=hdr, capture_output=True, text=True, timeout=20)  # token via stdin, not argv
@@ -2785,7 +2793,7 @@ def agy_usage(name):
     the API only reports the rolling 5h window. Cached 60s. {"error": ...} when it can't be read."""
     cache = acc_dir(name) / "usage.json"
     c = read_json(cache, {})
-    if now() - c.get("at", 0) < 60:
+    if not USAGE_FRESH and now() - c.get("at", 0) < 60:
         return c.get("data")
     tok = acc_dir(name) / "home" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     try:
@@ -2826,6 +2834,29 @@ def agy_usage(name):
             f["left"] = min(f["left"], q["remainingFraction"])  # the scarcest model of the family
             f["reset"] = max(f["reset"], q.get("resetTime", ""))
         data = {k: {"h5": round((1 - v["left"]) * 100, 1), "resets_at": v["reset"]} for k, v in fam.items()}
+        # Weekly: retrieveUserQuotaSummary. Pro lists the third-party group with separate "5h" / "weekly" buckets;
+        # other plans list per-model buckets that only show the cap closest to being reached ("closest").
+        r = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
+                            "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
+                           input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)
+        try:
+            closest, left = None, 2.0
+            for g in json.loads(r.stdout).get("groups", []):
+                for b in g.get("buckets", []):
+                    frac, w = b.get("remainingFraction"), b.get("window")
+                    if frac is None:
+                        continue
+                    if w in ("weekly", "5h"):
+                        fam_key = "tp" if "Claude" in g.get("displayName", "") else "gem"
+                        e = data.setdefault(fam_key, {})
+                        e["week" if w == "weekly" else "h5"] = round((1 - frac) * 100, 1)
+                        e["week_resets_at" if w == "weekly" else "resets_at"] = b.get("resetTime", "")
+                    elif frac < left:
+                        left, closest = frac, b.get("resetTime", "")
+            if closest is not None:
+                data["closest"] = {"pct": round((1 - left) * 100, 1), "resets_at": closest}
+        except (ValueError, AttributeError):
+            pass  # no summary: the 5h numbers above still stand
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return c.get("data") or {"error": "unavailable"}
     write_json(cache, {"at": now(), "data": data})
@@ -2836,6 +2867,8 @@ def cmd_accounts(a, cfg=None):
     cfg = cfg or load_config()
     st = acc_state_load()
     if getattr(a, "json", False):
+        global USAGE_FRESH
+        USAGE_FRESH = bool(getattr(a, "fresh", False))
         rows = []
         for name in cfg["accounts"]:
             e = acc_entry(st, name)
@@ -2852,7 +2885,8 @@ def cmd_accounts(a, cfg=None):
             repo = find_repo(a.repo, create=False)
         except SystemExit:
             pass
-        print(json.dumps({"now": now(), "accounts": rows, "leader": leader_usage(repo) if repo else None}))
+        print(json.dumps({"now": now(), "accounts": rows, "leader": leader_usage(repo) if repo else None,
+                          "leader_claude": claude_usage(None)}))
         return
     print(f"{C['B']}accounts{C['0']}")
     for name in cfg["accounts"]:
@@ -3731,6 +3765,7 @@ def main():
 
     p = add("accounts", lambda a: cmd_accounts(a), "account usage / balancing stats")
     p.add_argument("--json", action="store_true", help="machine-readable (used by the herdr Usage tab)")
+    p.add_argument("--fresh", action="store_true", help="with --json: don't use the 60s usage cache")
     p = add("models", cmd_models, "show tier → model priority")
     p.add_argument("--refresh", action="store_true", help="re-read the model list from agy now")
     add("agy-models", cmd_agy_models, "list models available in Antigravity")
