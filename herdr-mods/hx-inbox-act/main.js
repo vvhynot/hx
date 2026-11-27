@@ -133,13 +133,13 @@ export default class HxInboxAct extends View {
     let actions = [], hint = null, placeholder = null;
     if (isTask) {
       const review = button("a-review", "리뷰 요청", "plain", (cx) => this.leader(cx,
-        `[사용자] ${p.id} 리뷰해줘. diff를 확인하고 빌드·테스트를 돌려서 결과와 의견을 요약해 알려줘. 내가 확인하기 전에는 승인·병합하지 마.`, "리뷰를 요청했어요"));
+        `[사용자] ${p.id} 리뷰해줘. diff를 확인하고 빌드·테스트를 돌려서 문제없으면 내 승인 없이 승인·병합까지 진행하고, 문제가 있으면 반려하거나 나에게 물어봐.`, "리뷰를 요청했어요"));
       if (p.status === "review") {
         actions = [review,
           button("a-approve", "승인 확정", "primary", (cx) => this.leader(cx,
             `[사용자] ${p.id} 승인 확정. 리뷰 규칙대로 네가 hx approve 하고 병합까지 진행해.`, "승인을 리더에게 전달했어요")),
           button("a-reject", "반려", "danger", (cx) => this.reject(cx))];
-        hint = "승인과 병합은 리더가 합니다. 아래 입력칸의 글은 [반려]면 피드백, [승인 확정]이면 코멘트로 함께 가고, [코멘트 보내기]는 결정 없이 의견만 보냅니다.";
+        hint = "리더가 리뷰 후 스스로 승인·병합합니다. 아래 입력칸의 글은 [반려]면 피드백, [승인 확정]이면 코멘트로 함께 가고, [코멘트 보내기]는 결정 없이 의견만 보냅니다.";
       } else if (p.status === "pr") {
         actions = [review, button("a-merge", "병합 확정", "primary", (cx) => this.leader(cx,
           `[사용자] ${p.id} PR 병합 확정. 진행해.`, "병합을 리더에게 전달했어요"))];

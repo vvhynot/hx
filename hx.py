@@ -51,6 +51,9 @@ DEFAULT_CONFIG = {
     "leader_permission_mode": "auto",
     # push the base branch after every approved merge (only if the remote exists)
     "auto_push": True,
+    # team mode: after the leader reviewed and approved, merge the PR right away (`gh pr merge --squash`)
+    # instead of waiting for you. Off = you merge PRs on GitHub.
+    "auto_merge": False,
     "push_remote": "origin",
     "workers": 3,
     # machines hx can drive over SSH: `hx --on win up "goal"`. ssh = host alias in ~/.ssh/config (as seen from
@@ -2536,6 +2539,14 @@ def approve_team(a, cfg, repo):
         t["pr"], t["pr_url"] = num, url
         repo.save(t)
     print(f"{C['g']}PR #{num} {verb}{C['0']} for {t['id']} → {url}")
+    if cfg.get("auto_merge") and not a.no_merge:
+        # the leader reviewed it: merge now. A failure (conflict, required checks/reviews) leaves the PR open.
+        mr = gh(repo, "pr", "merge", str(num), "--squash", check=False)
+        if mr.returncode == 0:
+            sync_prs(repo, cfg, force=True)
+            print(f"{C['g']}PR #{num} merged{C['0']} (auto_merge) — dependents are unblocked.")
+            return
+        print(f"{C['y']}auto_merge failed — the PR stays open for a manual merge:{C['0']}\n{(mr.stdout or '').strip()[-400:]}")
     print("the task is done from hx's side; dependents unblock when the PR is merged (hx sync).")
 
 
@@ -2708,9 +2719,77 @@ def cmd_status(a):
     cmd_accounts(a, cfg)
 
 
+def leader_usage(repo):
+    """Tokens the leader (Claude Code under hx-leader) used, from its own transcript: last 5h / 24h."""
+    try:
+        sid = (repo.dir / "leader_session").read_text().strip()
+        f = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(repo.root)) / f"{sid}.jsonl"
+        if not f.exists():
+            return None
+    except OSError:
+        return None
+    t = now()
+    out = {"model": load_config().get("leader_model"), "h5": {"turns": 0, "tokens": 0}, "h24": {"turns": 0, "tokens": 0}}
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            d = json.loads(line)
+            u = (d.get("message") or {}).get("usage")
+            if d.get("type") != "assistant" or not u:
+                continue
+            ts = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (ValueError, KeyError, AttributeError):
+            continue
+        n = sum(u.get(k) or 0 for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens"))
+        for key, span in (("h5", 5 * 3600), ("h24", 24 * 3600)):
+            if t - ts <= span:
+                out[key]["turns"] += 1
+                out[key]["tokens"] += n
+    return out
+
+
+def claude_usage(name):
+    """5h / weekly utilization of a Claude account, the same numbers Claude Code's /usage shows (cached 60s)."""
+    cache = acc_dir(name) / "usage.json"
+    c = read_json(cache, {})
+    if now() - c.get("at", 0) < 60:
+        return c.get("data")
+    try:
+        cred = json.loads((acc_dir(name) / "claude" / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+        hdr = "\n".join([f"Authorization: Bearer {cred['accessToken']}", "anthropic-beta: oauth-2025-04-20",
+                         "User-Agent: claude-code/2", ""])
+        r = subprocess.run(["curl", "-sS", "-m", "15", "-H", "@-", "https://api.anthropic.com/api/oauth/usage"],
+                           input=hdr, capture_output=True, text=True, timeout=20)  # token via stdin, not argv
+        j = json.loads(r.stdout)
+        data = {"plan": cred.get("subscriptionType"),
+                "h5": {"pct": j["five_hour"]["utilization"], "resets_at": j["five_hour"]["resets_at"]},
+                "week": {"pct": j["seven_day"]["utilization"], "resets_at": j["seven_day"]["resets_at"]}}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return c.get("data")
+    write_json(cache, {"at": now(), "data": data})
+    return data
+
+
 def cmd_accounts(a, cfg=None):
     cfg = cfg or load_config()
     st = acc_state_load()
+    if getattr(a, "json", False):
+        rows = []
+        for name in cfg["accounts"]:
+            e = acc_entry(st, name)
+            rows.append({"name": name, "kind": acc_kind(name), "label": acc_label(name),
+                         "signed_in": (acc_dir(name) / "authed").exists(), "runs": e["runs"],
+                         "seconds": round(e["seconds"]), "busy": len(e["inflight"]), "last_used": e["last_used"],
+                         "families": e["by_family"],
+                         "plan": (acc_dir(name) / "plan").read_text().strip() if (acc_dir(name) / "plan").exists() else "",
+                         "usage": claude_usage(name) if acc_kind(name) == "claude" else None,
+                         "cooldown": {f: u for f, u in e["cooldown"].items() if u > now()}})
+        repo = None
+        try:
+            repo = find_repo(a.repo, create=False)
+        except SystemExit:
+            pass
+        print(json.dumps({"now": now(), "accounts": rows, "leader": leader_usage(repo) if repo else None}))
+        return
     print(f"{C['B']}accounts{C['0']}")
     for name in cfg["accounts"]:
         e = acc_entry(st, name)
@@ -3586,7 +3665,8 @@ def main():
     p.add_argument("--tiers", help="`add`: tiers to use the new agent in, e.g. hard,normal ('' = none)")
     p.add_argument("--model", help="model for `auth test`")
 
-    add("accounts", lambda a: cmd_accounts(a), "account usage / balancing stats")
+    p = add("accounts", lambda a: cmd_accounts(a), "account usage / balancing stats")
+    p.add_argument("--json", action="store_true", help="machine-readable (used by the herdr Usage tab)")
     p = add("models", cmd_models, "show tier → model priority")
     p.add_argument("--refresh", action="store_true", help="re-read the model list from agy now")
     add("agy-models", cmd_agy_models, "list models available in Antigravity")
@@ -3662,6 +3742,7 @@ def main():
     p.add_argument("-m", "--message")
     p.add_argument("--keep", action="store_true", help="keep worktree/branch")
     p.add_argument("--no-push", action="store_true", help="skip auto_push for this merge")
+    p.add_argument("--no-merge", action="store_true", help="team: only open the PR even if auto_merge is on")
     p.add_argument("--force", action="store_true")
     p = add("reject", cmd_reject, "send a task back with feedback")
     p.add_argument("id")

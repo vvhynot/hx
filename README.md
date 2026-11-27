@@ -239,3 +239,13 @@ Windows는 심볼릭 링크 권한 때문에 복사를 권장한다 (업데이�
 python herdr-mods/install.py          # herdr 앱 창을 연 채로. mods 복사 + hx-main 레이아웃 생성·전환
 ```
 앱 창은 **그 컴퓨터의** `~/.config/herdr-app`을 읽으므로, 창을 여는 컴퓨터마다 한 번씩 실행한다 (`Ctrl+Shift+L`로 원래 레이아웃 `main`과 전환).
+
+### Usage 탭 (계정별 사용량)
+
+오른쪽 패널에 계정마다 5시간 / 주간 사용량 막대가 나옵니다 (`install.py`가 같이 설치, `hx accounts --json`이 데이터).
+Claude 계정은 실제 사용률(Claude Code의 `/usage`와 같은 값)이고, Antigravity는 한도를 읽을 수 없으면 "측정 불가"입니다.
+
+### 자동 병합 (`auto_merge`)
+
+`~/.hx/config.json`에 `"auto_merge": true`를 넣으면 team 모드에서도 `hx approve`가 PR을 연 직후 스쿼시 병합까지 합니다
+(충돌 등으로 실패하면 PR만 열어 둠). 한 번만 건너뛰려면 `hx approve T-0XX --no-merge`. 기본값은 꺼짐입니다.

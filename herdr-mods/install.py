@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config" / "herdr-app")
-MODS = ("hx-inbox", "hx-inbox-act")
+MODS = ("hx-inbox", "hx-inbox-act", "hx-usage")
 NO_SWITCH = "--no-switch" in sys.argv
 
 
@@ -70,12 +70,15 @@ def main():
     if "hx-inbox" not in ids:
         col["children"].insert(ids.index("agents"), {
             "id": "hx-inbox", "type": "block", "size": {"px": 132}, "min": 70, "content": {"mod": "hx-inbox"}})
+    stack = find(d, "panel-body")
+    if stack is not None and "usage" not in [c.get("id") for c in stack["children"]]:
+        stack["children"].append({"id": "usage", "type": "block", "content": {"mod": "hx-usage"}})
     with open(layout, "w", encoding="utf-8", newline="\n") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
     print("layout", layout)
     if not NO_SWITCH:
         subprocess.run(["herdr-app", "do", "layout.switch", "--name", "hx-main"], capture_output=True, text=True)
-    print("done: the Decisions block is above Agents (layout hx-main; Ctrl+Shift+L cycles layouts)")
+    print("done: the Decisions block is above Agents, a Usage tab is in the right panel (layout hx-main; Ctrl+Shift+L cycles layouts)")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 {
   "leader_model": "opus",
   "leader_permission_mode": "auto",
+  "auto_merge": false,
   "workers": 3,
   "accounts": [],
   "tiers": {

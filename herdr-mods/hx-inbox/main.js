@@ -5,7 +5,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, spaces, run, exec, theme, window, openOverlay } from "herdr";
+import { agents, spaces, run, exec, hc, theme, window, openOverlay } from "herdr";
 
 const open = (p) => openOverlay({ mod: "hx-inbox-act", kind: "dialog", props: p, width: 640, height: 520 });
 
@@ -15,6 +15,7 @@ const TASK_COLOR = { review: "blocked", pr: "done", failed: "blocked" };
 export default class HxInbox extends View {
   init(_props, cx) {
     this.tasks = [];
+    this.ask = new Set();
     this.busy = false;
     this.refresh(cx);
     cx.timer.every(20000, (cx) => {
@@ -38,7 +39,8 @@ export default class HxInbox extends View {
           const r = await exec(win ? "cmd" : "hx", win ? ["/c", "hx", "-C", sp.folder, "ls"] : ["-C", sp.folder, "ls"],
             { timeout: 25000, on: sp.machine ?? null });
           for (const line of r.stdout.split(/\r?\n/)) {
-            const m = line.match(/^(T-\d+)\s+(review|pr|failed)\s+(.*)$/);
+            // review / pr are the leader's to review and merge; only a failed task needs the person
+            const m = line.match(/^(T-\d+)\s+(failed)\s+(.*)$/);
             if (!m) continue;
             const title = (m[3].match(/#\d+\s+(?:PR#\d+\s+)?(.*)$/)?.[1] ?? m[3]).trim();
             found.push({ id: m[1], status: m[2], title, space: sp.id, folder: sp.folder, machine: sp.machine ?? null,
@@ -46,6 +48,17 @@ export default class HxInbox extends View {
           }
         }
         this.tasks = found;
+        // A finished agent only counts when its last words ask the person something; a plain "done" report
+        // is not a decision. Only leaders in hx spaces are looked at (not other Claude sessions).
+        const hxSpaces = new Set(repos.map((s) => s.id));
+        const ask = new Set();
+        for (const a of agents().filter((x) => x.status === "done" && hxSpaces.has(x.space))) {
+          const r = await hc(["read", "--lines", "30", a.address]);
+          const tail = r.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+            .filter((l) => !/auto mode|shells?\b|esc to|Update installed|─{3,}/.test(l)).slice(-10).join("\n");
+          if (/[?？]|까요|인가요|할까|될까|괜찮을까|어떻게 할/.test(tail)) ask.add(a.address);
+        }
+        this.ask = ask;
       } catch (_e) {
         // hx not reachable this time: keep showing the last result
       } finally {
@@ -57,9 +70,9 @@ export default class HxInbox extends View {
 
   render() {
     const t = theme();
-    // blocked: asking through a dialog. done: finished its turn while nobody looked, which for a leader
-    // that asked in plain text is the only sign; it turns idle (and leaves here) once the person looks.
-    const waiting = agents().filter((a) => a.status === "blocked" || a.status === "done");
+    // blocked: asking through a dialog. done + this.ask: finished its turn with a question in plain text
+    // (see refresh); it turns idle (and leaves here) once the person looks.
+    const waiting = agents().filter((a) => a.status === "blocked" || (a.status === "done" && this.ask.has(a.address)));
     const items = [
       ...waiting.map((a) => ({
         key: `ag-${a.address}`, color: a.status === "blocked" ? t.blocked : t.done ?? t.blocked,
