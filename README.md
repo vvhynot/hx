@@ -228,3 +228,14 @@ mkdir -p ~/.claude/skills && ln -s ~/Developer/hx/skills/hx-team ~/.claude/skill
 Copy-Item -Recurse "$HOME\Developer\hx\skills\hx-team" "$HOME\.claude\skills\hx-team"
 ```
 Windows는 심볼릭 링크 권한 때문에 복사를 권장한다 (업데이트 후 다시 복사).
+
+## 14. herdr 앱의 "Decisions" 블록 (결정 대기 알림)
+리더·워커가 작업하다 사용자 판단을 기다리는 일이 화면 아래로 묻히지 않도록, 앱 사이드바의 Agents 위에 **Decisions** 블록을 띄운다 ([`herdr-mods/`](herdr-mods)).
+- 올라오는 것: 선택지 질문 중인 에이전트(blocked), 턴을 끝내고 아직 안 본 에이전트(done, 일반 텍스트로 질문한 리더 포함), `hx` 태스크의 `review`·`pr`·`failed`.
+- 행을 누르면 창이 열린다. 태스크는 작업 보고를 보여주고 [리뷰 요청] [승인 확정] [반려] [재시도] [취소] [병합 확정] [코멘트 보내기]를 제공한다. 입력칸의 글은 결정과 함께, 또는 코멘트만 리더에게 간다. 에이전트는 마지막 화면을 보며 바로 답장할 수 있다.
+- 버튼은 `hx`를 직접 실행하지 않고 **리더에게 메시지**를 보낸다. 승인·병합은 리더가 한다.
+- `hx · <repo>` 스페이스를 20초마다 `hx ls`로 읽는다. 다른 컴퓨터의 스페이스(원격 머신)도 읽는다.
+```bash
+python herdr-mods/install.py          # herdr 앱 창을 연 채로. mods 복사 + hx-main 레이아웃 생성·전환
+```
+앱 창은 **그 컴퓨터의** `~/.config/herdr-app`을 읽으므로, 창을 여는 컴퓨터마다 한 번씩 실행한다 (`Ctrl+Shift+L`로 원래 레이아웃 `main`과 전환).
