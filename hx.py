@@ -537,6 +537,13 @@ def hc_kill(addr):
     hc("rm", addr)
 
 
+def hc_kill_agent(repo, tid):
+    """End the task's interactive agy terminal, if one is running."""
+    t = hc_term(hc_name(repo, f"{tid.lower()}-agy"))
+    if t and t.get("state") == "live" and (t.get("labels") or {}).get("hx.repo") == hc_rid(repo):
+        hc_kill(t["address"])
+
+
 def hc_find_leader(repo):
     """The live leader terminal of this repo, if any."""
     for t in hc_terminals():
@@ -580,6 +587,8 @@ def hc_new_workspace(repo):
 
 def hc_close_workspace(repo, sess):
     """End the leader + task terminals and close the space (records are removed too)."""
+    for tid in list(task_ws_map(repo)):
+        hc_kill_agent(repo, tid)
     addrs = [e.get("pane") for e in task_ws_map(repo).values() if is_hc(e.get("pane"))]
     if is_hc(sess.get("leader_pane")):
         addrs.append(sess["leader_pane"])
@@ -1510,13 +1519,30 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
             return res
     cmd = agent_cmd(cfg, model, prompt, wt)
     env = account_env(cfg, account)
+    # Windows .cmd shims (npm's claude.CMD, codex.CMD) cut a multi-line argument at its first newline, so the
+    # worker only saw the first line of its task. Those CLIs read the prompt from stdin instead.
+    stdin_text = None
+    if WIN and str(cmd[0]).lower().endswith((".cmd", ".bat")) and parse_model(model)[0] in ("claude", "codex")             and prompt in cmd:
+        stdin_text = prompt
+        if parse_model(model)[0] == "claude":
+            cmd.remove(prompt)        # `claude -p` reads the prompt from stdin
+        else:
+            cmd[cmd.index(prompt)] = "-"  # `codex exec -` does
+
     limit = duration_sec(cfg["task_timeout"]) + 120  # agy enforces its own; this covers the other CLIs
     start = now()
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} =====\n")
         log.flush()
-        proc = subprocess.Popen(cmd, cwd=str(wt), env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        proc = subprocess.Popen(cmd, cwd=str(wt), env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                encoding="utf-8" if stdin_text else None, errors="replace" if stdin_text else None)
+        if stdin_text:
+            try:
+                proc.stdin.write(stdin_text)
+                proc.stdin.close()
+            except OSError:
+                pass
         out_lines = []
         cancelled = {"v": False}
 
@@ -1603,8 +1629,14 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     script.parent.mkdir(parents=True, exist_ok=True)
     launcher = _launcher_script(account_env(cfg, account), wt, agent_bin(cfg, "antigravity"), argv,
                                 script.with_suffix(".ps1" if WIN else ".sh"))
+    # The app nests a terminal that has no window label (no herdr.space) under its parent agent in the Agents
+    # list. Parent = the leader, so the worker shows up beneath it; --outlive-parent keeps the run going if the
+    # leader's program restarts. Without a hc leader it stays a child of this task's terminal.
+    leader = read_json(repo.session, {}).get("leader_pane")
+    place = ["--parent", leader, "--outlive-parent"] if is_hc(leader) else []
     res, err = hc("run", "--bg", "--no-notify", "--name", hc_name(repo, f"{tid.lower()}-agy"), "--cwd", str(wt),
-                  "--label", f"hx.repo={hc_rid(repo)}", "--label", "hx.role=agent", "--label", f"hx.task={tid}", *launcher)
+                  "--label", f"hx.repo={hc_rid(repo)}", "--label", "hx.role=agent", "--label", f"hx.task={tid}",
+                  *place, *launcher)
     addr = (res or {}).get("address")
     if not addr:
         print(f"[{ts()}] could not start an agy terminal ({err[:160]}) — using `agy -p`")
@@ -1925,6 +1957,7 @@ def live_task_ws(repo, tid, live=None):
 def close_task_ws(repo, tid):
     ws, pane = live_task_ws(repo, tid)
     if is_hc(pane):
+        hc_kill_agent(repo, tid)
         hc_kill(pane)
     elif ws:
         herdr("workspace", "close", ws)
@@ -2090,6 +2123,11 @@ def cmd_dispatch(a):
     repo = find_repo(a.repo)
     pidf = repo.dir / "dispatch.pid"
     other = dispatch_pid(repo)
+    for _ in range(50):  # a restart after an hx update starts the new process while the old one is still exiting
+        if not other or other == os.getpid():
+            break
+        time.sleep(0.2)
+        other = dispatch_pid(repo)
     if other and other != os.getpid():
         die(f"a dispatcher is already running for this repo (pid {other})")
     pidf.write_text(str(os.getpid()))
@@ -2104,6 +2142,9 @@ def cmd_dispatch(a):
         while True:
             if os.path.getmtime(__file__) != src_mtime:
                 log("hx updated — restarting dispatcher")
+                # Windows has no exec: the new process starts while this one waits for it, so release the pid file
+                # first or the new dispatcher sees this one and quits (leaving no dispatcher at all)
+                pidf.unlink(missing_ok=True)
                 replace_process([sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
             cfg = load_config()
             sess = read_json(repo.session, {})
@@ -3208,7 +3249,7 @@ def choose_mux(cfg, repo, forced=None):
 def leader_running(pane):
     if is_hc(pane):
         return hc_is_claude(pane)
-    return bool(re.search(r"(^|/)claude\b", pane_procs(pane), re.M))
+    return bool(re.search(r"(^|[\\/\s])claude\b", pane_procs(pane), re.M | re.I))  # Windows: ...\npm\claude.CMD
 
 
 def reattach(a, cfg, repo, found, kind="herdr"):
