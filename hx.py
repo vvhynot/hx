@@ -2819,7 +2819,9 @@ def agy_usage(name):
         if exp < now():
             return {"error": "token expired"}
         hdr = "\n".join([f"Authorization: Bearer {t['access_token']}", "Content-Type: application/json",
-                         "User-Agent: antigravity", ""])
+                         # the quota service hides the Gemini group from clients that look old (< 2.6.0), so
+                         # present the current Antigravity version, like the app does
+                         f"User-Agent: antigravity/2.24.0 {'darwin/arm64' if MAC else 'windows/amd64'}", ""])
         r = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
                             "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"],
                            input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)  # token via stdin
@@ -2837,7 +2839,8 @@ def agy_usage(name):
         # Weekly: retrieveUserQuotaSummary. Pro lists the third-party group with separate "5h" / "weekly" buckets;
         # other plans list per-model buckets that only show the cap closest to being reached ("closest").
         r = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
-                            "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
+                            # the daily host is what the app reads; the prod host serves stale numbers
+                            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
                            input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)
         try:
             closest, left = None, 2.0

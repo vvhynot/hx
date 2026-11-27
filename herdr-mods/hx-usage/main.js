@@ -89,26 +89,19 @@ export default class HxUsage extends View {
       const k = `${a.name}-${win}`;
       if (a.kind === "claude") {
         const u = a.usage?.[win];
-        const note = a.usage?.error === "token expired" ? "Token expired (renews when Claude runs)"
+        const note = a.usage?.error === "token expired" ? "Token expired (renews when it runs)"
           : u ? (a.usage.stale ? `Previous value · ${reset(u.resets_at)}` : reset(u.resets_at)) : "Lookup failed";
         return [bar(k, "Claude", u?.pct ?? null, note)];
       }
       const g = a.agy ?? {};
       if (g.error) {
-        const why = { "not signed in": "Not signed in", "token expired": "Token expired (renews when a worker runs)" }[g.error] ?? g.error;
+        const why = { "not signed in": "Not signed in", "token expired": "Token expired (renews when it runs)" }[g.error] ?? g.error;
         return [bar(k, "Antigravity", null, why)];
       }
-      if ((a.plan || "").toLowerCase() === "pro") {
-        const at = (f) => (win === "h5" ? g[f]?.h5 : g[f]?.week) ?? null;
-        const rs = (f) => reset(win === "h5" ? g[f]?.resets_at : g[f]?.week_resets_at);
-        return [bar(`${k}-gem`, "Gemini", at("gem"), at("gem") == null ? "Weekly limit not available" : rs("gem")),
-          bar(`${k}-tp`, "Third-party", at("tp"), rs("tp"))];
-      }
-      if (win === "h5") {
-        const v = Math.max(g.gem?.h5 ?? 0, g.tp?.h5 ?? 0);
-        return [bar(k, "All models", g.gem || g.tp ? v : null, reset(g.gem?.resets_at ?? g.tp?.resets_at))];
-      }
-      return [bar(k, "All models", g.closest?.pct ?? null, g.closest ? `Closer of 5h / weekly cap · ${reset(g.closest.resets_at)}` : null)];
+      // every Antigravity plan reports Gemini and Claude/GPT (third-party) separately, each with a 5h and a weekly cap
+      const at = (f) => (win === "h5" ? g[f]?.h5 : g[f]?.week) ?? null;
+      const rs = (f) => reset(win === "h5" ? g[f]?.resets_at : g[f]?.week_resets_at);
+      return [bar(`${k}-gem`, "Gemini", at("gem"), rs("gem")), bar(`${k}-tp`, "Third-party", at("tp"), rs("tp"))];
     };
 
     // acc1..acc4, then the leader: the Claude login it runs under (real 5h / weekly %)

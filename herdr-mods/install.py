@@ -70,20 +70,23 @@ def main():
     if "hx-inbox" not in ids:
         col["children"].insert(ids.index("agents"), {
             "id": "hx-inbox", "type": "block", "size": {"px": 132}, "min": 70, "content": {"mod": "hx-inbox"}})
+    # Usage is its own always-visible column right of the Files / Changes panel, so clicking Files or Changes
+    # (which switch that panel's stack and hide it) never takes the usage view away.
+    body = find(d, "work-body")
     stack = find(d, "panel-body")
-    if stack is not None and "usage" not in [c.get("id") for c in stack["children"]]:
-        stack["children"].append({"id": "usage", "type": "block", "content": {"mod": "hx-usage"}})
-    if stack is not None:
-        stack["active"] = "usage"
-        panel = find(d, "panel")
-        if panel is not None:
-            panel.pop("hidden", None)  # the stock layout starts with the right panel hidden
+    if stack is not None:  # an earlier version put it in the Files / Changes stack
+        stack["children"] = [c for c in stack["children"] if c.get("id") != "usage"]
+        stack["active"] = "files"
+    if body is not None and find(d, "usage-panel") is None:
+        ids = [c.get("id") for c in body["children"]]
+        body["children"].insert(ids.index("panel") + 1 if "panel" in ids else len(ids), {
+            "id": "usage-panel", "type": "block", "content": {"mod": "hx-usage"}, "size": {"px": 300}, "min": 240, "max": 520})
     with open(layout, "w", encoding="utf-8", newline="\n") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
     print("layout", layout)
     if not NO_SWITCH:
         subprocess.run(["herdr-app", "do", "layout.switch", "--name", "hx-main"], capture_output=True, text=True)
-    print("done: the Decisions block is above Agents, a Usage tab is in the right panel (layout hx-main; Ctrl+Shift+L cycles layouts)")
+    print("done: the Decisions block is above Agents, Usage is its own panel on the right (layout hx-main; Ctrl+Shift+L cycles layouts)")
 
 
 if __name__ == "__main__":
