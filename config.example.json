@@ -4,18 +4,46 @@
   "workers": 3,
   "accounts": [],
   "tiers": {
-    "hard": ["gemini-4-neon-high", "gemini-4-argon", "claude-opus-4-6-thinking", "claude-sonnet-4-6", "gemini-4-hydrogen-xhigh"],
-    "normal": ["gemini-4-hydrogen-high", "gemini-3.8-flash-high", "claude-sonnet-4-6"],
-    "easy": ["gemini-4-hydrogen-low", "gemini-3.8-flash-low"]
+    "hard": [
+      "gemini-4-argon-high",
+      "gemini-4-neon-high",
+      "claude-opus-5-5-high",
+      "claude-opus-4-6-thinking",
+      "claude-sonnet-5-5-high",
+      "claude-sonnet-4-6",
+      "gemini-4-hydrogen-xhigh"
+    ],
+    "normal": [
+      "gemini-4-hydrogen-high",
+      "gemini-3.8-flash-high",
+      "claude-sonnet-5-5-medium",
+      "claude-sonnet-4-6"
+    ],
+    "easy": [
+      "gemini-4-hydrogen-low",
+      "gemini-3.8-flash-low"
+    ]
   },
-  "fallback_models": ["claude-sonnet-4-6", "gemini-3.8-flash-high", "gpt-oss-120b-medium"],
+  "fallback_models": [
+    "claude-sonnet-4-6",
+    "gemini-3.8-flash-high",
+    "gpt-oss-120b-medium"
+  ],
   "auto_push": true,
   "push_remote": "origin",
   "pr_sync_sec": 300,
   "prevent_sleep": true,
   "herdr_session": "",
   "machines": {
-    "mac": {"ssh": "mac", "os": "mac", "repos_root": "~/Developer"},
-    "win": {"ssh": "my-windows-pc", "os": "windows", "repos_root": "C:\\Users\\me\\Developer"}
+    "mac": {
+      "ssh": "mac",
+      "os": "mac",
+      "repos_root": "~/Developer"
+    },
+    "win": {
+      "ssh": "my-windows-pc",
+      "os": "windows",
+      "repos_root": "C:\\Users\\me\\Developer"
+    }
   }
 }

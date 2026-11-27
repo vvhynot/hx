@@ -69,8 +69,9 @@ DEFAULT_CONFIG = {
     # Plain IDs are Antigravity models; other agents use "<agent>:<model>" — claude:opus, codex:default,
     # opencode:anthropic/claude-sonnet-4-6, pi:default ("default" = that CLI's own default model).
     "tiers": {
-        "hard": ["gemini-4-neon-high", "gemini-4-argon", "claude-opus-4-6-thinking", "claude-sonnet-4-6", "gemini-4-hydrogen-xhigh"],
-        "normal": ["gemini-4-hydrogen-high", "gemini-3.8-flash-high", "claude-sonnet-4-6"],
+        "hard": ["gemini-4-argon-high", "gemini-4-neon-high", "claude-opus-5-5-high", "claude-opus-4-6-thinking",
+                 "claude-sonnet-5-5-high", "claude-sonnet-4-6", "gemini-4-hydrogen-xhigh"],
+        "normal": ["gemini-4-hydrogen-high", "gemini-3.8-flash-high", "claude-sonnet-5-5-medium", "claude-sonnet-4-6"],
         "easy": ["gemini-4-hydrogen-low", "gemini-3.8-flash-low"],
     },
     # used only when every account is out of quota for all of a tier's models
@@ -891,7 +892,10 @@ def model_family(model):
         fam = next((f for f in ("opus", "sonnet", "haiku") if f in m), m)
         return f"{kind}:{fam}"
     m = mid.lower()
-    if "gemini" in m and any(x in m for x in ("pro", "argon", "carbon", "neon")):
+    for x in ("neon", "argon", "carbon"):  # each Gemini 4 model has its own quota
+        if "gemini" in m and x in m:
+            return f"gemini-{x}"
+    if "gemini" in m and "pro" in m:
         return "gemini-pro"
     if "gemini" in m and "hydrogen" in m:
         return "gemini-hydrogen"
@@ -943,7 +947,7 @@ def acc_entry(st, name):
 def account_runs(name, model):
     """The account's CLI matches the model, and for pi models ('pi:<provider>/<id>') so does its provider."""
     kind, mid = parse_model(model)
-    if acc_kind(name) != kind:
+    if acc_kind(name) != kind or not account_offers(name, model):
         return False
     prov = acc_meta(name, "pi_provider")
     if kind == "pi" and prov and "/" in mid:
@@ -995,25 +999,44 @@ def release_account(name, model, seconds, quota_hit, cfg):
         write_json(ACC_STATE, st)
 
 
-def available_models(cfg, max_age=6 * 3600):
-    """Model IDs agy currently offers (cached). None if unknown — then nothing is filtered."""
+def account_models(cfg, max_age=6 * 3600):
+    """{account: [model IDs]} that agy offers each Antigravity account (cached). Paid plans get more models."""
     cache = STATE_DIR / "models.json"
     c = read_json(cache, {})
-    if c.get("models") and now() - c.get("ts", 0) < max_age:
-        return set(c["models"])
-    for a in cfg["accounts"]:
-        if acc_kind(a) != "antigravity" or not (acc_dir(a) / "authed").exists():
-            continue
+    want = [a for a in cfg["accounts"] if acc_kind(a) == "antigravity" and (acc_dir(a) / "authed").exists()]
+    have = c.get("accounts") or {}
+    if have and now() - c.get("ts", 0) < max_age and all(a in have for a in want):
+        return {a: have[a] for a in want}
+    out = {}
+    for a in want:
         try:
             r = subprocess.run([cfg["agy_path"], "models"], env=agy_env(cfg, a), stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=60)
+            ids = [l.split("\t")[0].strip() for l in r.stdout.splitlines() if "\t" in l]
         except subprocess.TimeoutExpired:
-            continue
-        ids = [l.split("\t")[0].strip() for l in r.stdout.splitlines() if "\t" in l]
-        if r.returncode == 0 and ids:
-            write_json(cache, {"ts": now(), "models": ids})
-            return set(ids)
-    return set(c["models"]) if c.get("models") else None
+            ids = []
+        if ids:
+            out[a] = ids
+        elif a in have:
+            out[a] = have[a]  # keep the last known list rather than treating the account as empty
+    if out:
+        write_json(cache, {"ts": now(), "accounts": out})
+    return out
+
+
+def available_models(cfg, max_age=6 * 3600):
+    """Model IDs at least one Antigravity account offers. None if unknown — then nothing is filtered."""
+    per = account_models(cfg, max_age)
+    return set(m for ids in per.values() for m in ids) if per else None
+
+
+def account_offers(name, model):
+    """False only when we know this Antigravity account's plan doesn't include the model."""
+    kind, mid = parse_model(model)
+    if kind != "antigravity":
+        return True
+    ids = (read_json(STATE_DIR / "models.json", {}).get("accounts") or {}).get(name)
+    return ids is None or mid in ids
 
 
 def model_usable(cfg, model, avail=None, ready=None):
@@ -2159,11 +2182,13 @@ def cmd_models(a):
 
     def show(m):
         kind, mid = parse_model(m)
-        if not any(account_runs(x, m) for x in kinds):
-            return f"{C['d']}{m} (no {kind} account){C['0']}"
         if kind == "antigravity" and avail is not None and mid not in avail:
             return f"{C['d']}{m} (not offered){C['0']}"
-        return m
+        who = [x for x in kinds if account_runs(x, m)]
+        if not who:
+            return f"{C['d']}{m} (no {kind} account){C['0']}"
+        same = [x for x in kinds if acc_kind(x) == kind]
+        return m if len(who) == len(same) else f"{m} {C['d']}({', '.join(who)}){C['0']}"
     for tier, models in cfg["tiers"].items():
         shown = [show(m) for m in models]
         print(f"  {tier:<7} → {' → '.join(shown)}")
