@@ -10,6 +10,7 @@ Accounts: every account keeps its sign-in in its own directory (~/.hx/accounts/<
 """
 import argparse
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -69,13 +70,19 @@ DEFAULT_CONFIG = {
     # Plain IDs are Antigravity models; other agents use "<agent>:<model>" — claude:opus, codex:default,
     # opencode:anthropic/claude-sonnet-4-6, pi:default ("default" = that CLI's own default model).
     "tiers": {
-        "hard": ["gemini-4-argon-high", "gemini-4-neon-high", "claude-opus-5-5-high", "claude-opus-4-6-thinking",
-                 "claude-sonnet-5-5-high", "claude-sonnet-4-6", "gemini-4-hydrogen-xhigh"],
-        "normal": ["gemini-4-hydrogen-high", "gemini-3.8-flash-high", "claude-sonnet-5-5-medium", "claude-sonnet-4-6"],
-        "easy": ["gemini-4-hydrogen-low", "gemini-3.8-flash-low"],
+        "hard": ["gemini-4-carbon-high", "gemini-4-neon-high", "claude-opus-5-5-high", "gemini-4-hydrogen-xhigh"],
+        "normal": ["gemini-4-hydrogen-high"],
+        "easy": ["gemini-4-hydrogen-low"],
     },
     # used only when every account is out of quota for all of a tier's models
-    "fallback_models": ["claude-sonnet-4-6", "gemini-3.8-flash-high", "gpt-oss-120b-medium"],
+    "fallback_models": ["claude-sonnet-5-5-high"],
+    # what each plan may run (patterns on model IDs; agy's own list still applies) and its rank: when several
+    # accounts can run a model, the lowest rank goes first, so paid quota is kept for what only it can do.
+    # Set an account's plan with `hx auth plan acc3 pro`; accounts without a plan run anything at rank 0.
+    "plans": {
+        "free": {"rank": 1, "models": ["gemini-4-hydrogen-*"]},
+        "pro": {"rank": 2, "models": ["*"]},
+    },
     "task_timeout": "60m",
     "quota_cooldown_min": 30,
     # 503 "no capacity" etc. — not the account's fault: wait and retry
@@ -944,10 +951,24 @@ def acc_entry(st, name):
     return e
 
 
-def account_runs(name, model):
-    """The account's CLI matches the model, and for pi models ('pi:<provider>/<id>') so does its provider."""
+def acc_plan(cfg, name):
+    """(plan name, {"rank", "models"}) — no plan: everything, rank 0."""
+    plan = acc_meta(name, "plan")
+    return plan, cfg.get("plans", {}).get(plan) or {"rank": 0, "models": ["*"]}
+
+
+def plan_allows(cfg, name, model):
+    kind, mid = parse_model(model)
+    pats = acc_plan(cfg, name)[1].get("models") or ["*"]
+    return any(fnmatch.fnmatchcase(mid if kind == "antigravity" else model, p) for p in pats)
+
+
+def account_runs(name, model, cfg=None):
+    """The account's CLI and plan cover the model (agy offers it, for pi the provider matches)."""
     kind, mid = parse_model(model)
     if acc_kind(name) != kind or not account_offers(name, model):
+        return False
+    if not plan_allows(cfg or load_config(), name, model):
         return False
     prov = acc_meta(name, "pi_provider")
     if kind == "pi" and prov and "/" in mid:
@@ -963,14 +984,16 @@ def acquire_account(cfg, model, exclude=()):
         st = acc_state_load()
         best, best_key, earliest = None, None, None
         for a in cfg["accounts"]:
-            if a in exclude or not account_runs(a, model) or not (acc_dir(a) / "authed").exists():
+            if a in exclude or not account_runs(a, model, cfg) or not (acc_dir(a) / "authed").exists():
                 continue
             e = acc_entry(st, a)
             cd = e["cooldown"].get(fam, 0)
             if cd > now():
                 earliest = cd if earliest is None else min(earliest, cd)
                 continue
-            key = (len(e["inflight"]), e["by_family"].get(fam, 0), e["runs"], e["last_used"])
+            # cheapest plan first (paid quota stays for what only it can run), then the least busy / used
+            key = (acc_plan(cfg, a)[1].get("rank", 0), len(e["inflight"]), e["by_family"].get(fam, 0),
+                   e["runs"], e["last_used"])
             if best_key is None or key < best_key:
                 best, best_key = a, key
         if best:
@@ -1042,7 +1065,7 @@ def account_offers(name, model):
 def model_usable(cfg, model, avail=None, ready=None):
     """A signed-in account can run the model (and agy offers it, for Antigravity models)."""
     kind, mid = parse_model(model)
-    if ready is not None and not any(account_runs(a, model) for a in ready):
+    if ready is not None and not any(account_runs(a, model, cfg) for a in ready):
         return False
     return kind != "antigravity" or avail is None or mid in avail
 
@@ -2184,7 +2207,7 @@ def cmd_models(a):
         kind, mid = parse_model(m)
         if kind == "antigravity" and avail is not None and mid not in avail:
             return f"{C['d']}{m} (not offered){C['0']}"
-        who = [x for x in kinds if account_runs(x, m)]
+        who = [x for x in kinds if account_runs(x, m, cfg)]
         if not who:
             return f"{C['d']}{m} (no {kind} account){C['0']}"
         same = [x for x in kinds if acc_kind(x) == kind]
@@ -2240,7 +2263,8 @@ def auth_status(cfg):
         prov = prov or ("Google · Antigravity" if acc_kind(name) == "antigravity" else acc_kind(name))
         pp = acc_meta(name, "pi_provider")
         prov += f" ({pp})" if pp and acc_kind(name) == "pi" and prov.startswith("Other") else ""
-        print(f"  {name:<6} {prov:<28} {state}{C['0']} {acc_label(name)}{extra}")
+        plan = acc_meta(name, "plan") or "-"
+        print(f"  {name:<6} {prov:<28} {plan:<6} {state}{C['0']} {acc_label(name)}{extra}")
     if not cfg["accounts"]:
         print("  no accounts — add one with `hx auth add`")
 
@@ -2499,8 +2523,16 @@ def auth_add(cfg, a):
         key = os.environ.get("HX_API_KEY") or (ask_secret("API key (input hidden): ") if tty else
                                                 die("set HX_API_KEY to pass the key without a terminal"))
     acc_dir(name).mkdir(parents=True, exist_ok=True)
+    plan = a.plan or ""
+    plans = cfg.get("plans", {})
+    if not plan and tty and plans:
+        opts = [(k, f"rank {v.get('rank', 0)} · {', '.join(v.get('models') or ['*'])}") for k, v in plans.items()]
+        i = pick("plan of this account:", [("(none — anything it offers)", "")] + opts)
+        plan = opts[i - 1][0] if i else ""
+    if plan and plan not in plans:
+        die(f"unknown plan '{plan}' (have: {', '.join(plans)})")
     for f, v in (("kind", kind), ("provider", prov["id"]), ("pi_provider", pprov), ("auth", prov["auth"]),
-                 ("label", label)):
+                 ("label", label), ("plan", plan)):
         if v:
             (acc_dir(name) / f).write_text(v)
     save_accounts(cfg["accounts"] + [name])
@@ -2588,6 +2620,33 @@ def auth_renumber(cfg):
                 print(f"  {C['y']}{t}: Claude Code keys its keychain entry to the folder — run `hx auth login {t}`{C['0']}")
 
 
+def auth_plan(cfg, a):
+    plans = cfg.get("plans", {})
+    if not a.name:
+        for k, v in plans.items():
+            print(f"  {k:<8} rank {v.get('rank', 0)}  {', '.join(v.get('models') or ['*'])}")
+        print()
+        for x in cfg["accounts"]:
+            print(f"  {x:<6} {acc_meta(x, 'plan') or '(none)'}")
+        print(f"\nset: hx auth plan <account> <{' | '.join(plans)} | none>   ·   edit plans in {CONFIG_PATH}")
+        return
+    name = f"acc{a.name}" if a.name.isdigit() else a.name
+    if name not in cfg["accounts"]:
+        die(f"unknown account {name}")
+    if not a.value:
+        print(f"{name}: {acc_meta(name, 'plan') or '(none)'}")
+        return
+    f = acc_dir(name) / "plan"
+    if a.value == "none":
+        if f.exists():
+            f.unlink()
+    elif a.value not in plans:
+        die(f"unknown plan '{a.value}' (have: {', '.join(plans)})")
+    else:
+        f.write_text(a.value)
+    print(f"{name} → plan {a.value}")
+
+
 def cmd_auth(a):
     cfg = load_config()
     ensure_global()
@@ -2597,6 +2656,8 @@ def cmd_auth(a):
         return auth_add(cfg, a)
     if a.action == "renumber":
         return auth_renumber(cfg)
+    if a.action == "plan":
+        return auth_plan(cfg, a)
     name = a.name
     if not name:
         die(f"usage: hx auth {a.action} <account>  (e.g. acc1)")
@@ -2939,13 +3000,15 @@ def main():
         return p
 
     p = add("auth", cmd_auth, "worker accounts: add | status | login | test | logout | remove | renumber")
-    p.add_argument("action", choices=["add", "status", "login", "test", "logout", "remove", "renumber"])
+    p.add_argument("action", choices=["add", "status", "login", "test", "logout", "remove", "renumber", "plan"])
     p.add_argument("name", nargs="?", help="account (acc1 …); `add` picks the next free one")
+    p.add_argument("value", nargs="?", help="`plan`: plan name for the account (config: plans), 'none' to clear")
     p.add_argument("--provider", help="`add`: " + " | ".join(x["id"] for x in PROVIDERS))
     p.add_argument("--via", help="`add`: CLI to run it with when several can (" + " | ".join(AGENTS) + ")")
     p.add_argument("--pi-provider", help="`add --provider api-key`: pi provider id (google, deepseek, …)")
     p.add_argument("--kind", help=argparse.SUPPRESS)
     p.add_argument("--label", help="note, e.g. the email of this account")
+    p.add_argument("--plan", help="`add`: plan of the account (config: plans)")
     p.add_argument("--tiers", help="`add`: tiers to use the new agent in, e.g. hard,normal ('' = none)")
     p.add_argument("--model", help="model for `auth test`")
 
