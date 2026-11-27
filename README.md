@@ -16,21 +16,36 @@ gh auth login
 업데이트는 `git -C ~/Developer/hx pull` 이면 끝 (돌고 있는 배정기는 쉬는 틈에 새 코드로 재시작한다).
 
 ## 2. 워커 계정 추가
+opencode의 `auth login`이나 pi의 `/login`처럼 **어떤 서비스 계정인지 고르고 → 로그인**하면 된다.
 ```bash
-hx auth add            # 에이전트 고르기 → (없으면 설치 안내) → 로그인 → 테스트 → 등급(tier)에 넣을지 선택
-hx auth status         # 계정별 에이전트와 로그인 상태
+hx auth add            # 일반 터미널에서 (Claude Code의 ! 로는 안 됨 — 입력/브라우저 로그인이 필요)
 ```
 ```
-Which agent is the new account for?
-  1) antigravity  Antigravity CLI (agy)  Google account
-  2) claude       Claude Code            Claude Pro/Max subscription or Console
-  3) codex        OpenAI Codex CLI       ChatGPT account or API key
-  4) opencode     OpenCode               any provider (Anthropic, OpenAI, ...)
-  5) pi           pi coding agent        subscription OAuth or API key (/login)
+Add a worker account — select provider  ↑↓ move · type to search · enter select · esc cancel
+  search:
+❯ Google · Antigravity          Google account — Gemini 4, Claude 4.6, GPT-OSS · via agy
+  Anthropic · Claude Pro/Max    subscription sign-in · via claude
+  Anthropic · API key           console.anthropic.com key · via claude
+  OpenAI · ChatGPT Plus/Pro     subscription sign-in (Codex) · via pi
+  OpenAI · API key              platform.openai.com key · via pi
+  GitHub Copilot                subscription sign-in · via pi
+  xAI · Grok subscription       subscription sign-in · via pi
+  Kimi Code                     subscription sign-in · via pi
+  OpenRouter                    sign-in · via pi
+  Other API key                 Gemini API, DeepSeek, Mistral, Groq, … · via pi
+  Other providers via OpenCode  OpenCode's own provider list · needs opencode
 ```
-- 한 번 로그인하면 계속 유지된다. 계정마다 로그인 정보가 `~/.hx/accounts/accN/`에 따로 저장돼서 같은 서비스 계정 여러 개를 같이 쓸 수 있다.
-- 비대화형: `hx auth add --kind claude --label me@example.com --tiers hard,normal`
-- 기타: `hx auth login acc2`(다시 로그인) · `hx auth test acc2`(실제 요청 테스트) · `hx auth logout acc2` · `hx auth remove acc2`(휴지통으로) · `hx auth renumber`(acc2, acc3 → acc1, acc2로 당기기)
+1. 서비스를 고른다 (화살표 또는 글자를 쳐서 검색).
+2. 어떤 CLI로 돌릴지는 hx가 정한다 — 설치된 것 중 첫 번째 (예: OpenAI는 codex가 있으면 codex, 없으면 pi). 하나도 없으면 설치 명령을 보여주고 바로 설치할지 묻는다.
+3. 로그인: 구독 계정은 그 CLI의 브라우저 로그인 화면이 바로 열린다 (pi는 `/login <서비스>`까지 hx가 입력해 준다). API 키는 화면에 보이지 않게 입력받아 그 계정 폴더에만 저장한다.
+4. 실제 요청으로 테스트하고, 어느 난이도(tier)에 쓸지 고른다 (pi는 그 서비스의 모델 목록에서 고른다).
+
+- 한 번 로그인하면 계속 유지된다. 계정마다 로그인 정보가 `~/.hx/accounts/accN/`에 따로 있어서 같은 서비스 계정 여러 개를 같이 쓸 수 있다.
+- `hx auth status` — 계정별 서비스와 로그인 상태
+- 비대화형: `hx auth add --provider anthropic --label me@example.com --tiers hard,normal`
+  (API 키는 `HX_API_KEY=... hx auth add --provider api-key --pi-provider deepseek`, 실행할 CLI 지정은 `--via pi`)
+- 기타: `hx auth login acc2`(다시 로그인 / 새 키) · `hx auth test acc2`(실제 요청 테스트) · `hx auth logout acc2` ·
+  `hx auth remove acc2`(휴지통으로) · `hx auth renumber`(acc2, acc3 → acc1, acc2로 당기기)
 
 ## 3. 평소 사용 흐름
 ```bash

@@ -620,6 +620,39 @@ AGENT_TEST_MODEL = {"antigravity": "gemini-3.8-flash-low", "claude": "haiku"}
 # sign-in problems of the non-agy CLIs (agy's are in config account_error_patterns)
 AGENT_AUTH_ERRORS = ["not logged in", "please run /login", "authentication_error", "invalid api key",
                      "invalid x-api-key", "login required", "no models available"]
+# `hx auth add` starts from the service you have an account with (like `opencode auth login` or pi's /login)
+# and runs it through the first installed CLI in "via". "pi" = pi's provider id.
+PROVIDERS = [
+    {"id": "antigravity", "title": "Google · Antigravity", "note": "Google account — Gemini 4, Claude 4.6, GPT-OSS",
+     "via": ["antigravity"], "auth": "oauth"},
+    {"id": "anthropic", "title": "Anthropic · Claude Pro/Max", "note": "subscription sign-in",
+     "via": ["claude", "pi"], "auth": "oauth", "pi": "anthropic"},
+    {"id": "anthropic-key", "title": "Anthropic · API key", "note": "console.anthropic.com key",
+     "via": ["claude", "pi"], "auth": "key", "pi": "anthropic"},
+    {"id": "openai-codex", "title": "OpenAI · ChatGPT Plus/Pro", "note": "subscription sign-in (Codex)",
+     "via": ["codex", "pi"], "auth": "oauth", "pi": "openai-codex"},
+    {"id": "openai-key", "title": "OpenAI · API key", "note": "platform.openai.com key",
+     "via": ["codex", "pi"], "auth": "key", "pi": "openai"},
+    {"id": "github-copilot", "title": "GitHub Copilot", "note": "subscription sign-in",
+     "via": ["pi"], "auth": "oauth", "pi": "github-copilot"},
+    {"id": "xai", "title": "xAI · Grok subscription", "note": "subscription sign-in",
+     "via": ["pi"], "auth": "oauth", "pi": "xai"},
+    {"id": "kimi-coding", "title": "Kimi Code", "note": "subscription sign-in",
+     "via": ["pi"], "auth": "oauth", "pi": "kimi-coding"},
+    {"id": "openrouter", "title": "OpenRouter", "note": "sign-in", "via": ["pi"], "auth": "oauth", "pi": "openrouter"},
+    {"id": "api-key", "title": "Other API key", "note": "Gemini API, DeepSeek, Mistral, Groq, …",
+     "via": ["pi"], "auth": "key"},
+    {"id": "opencode", "title": "Other providers via OpenCode", "note": "OpenCode's own provider list",
+     "via": ["opencode"], "auth": "oauth"},
+]
+# API-key providers pi knows (its provider id, name)
+PI_KEY_PROVIDERS = [
+    ("google", "Google Gemini API"), ("deepseek", "DeepSeek"), ("mistral", "Mistral"), ("groq", "Groq"),
+    ("xai", "xAI"), ("openrouter", "OpenRouter"), ("cerebras", "Cerebras"), ("fireworks", "Fireworks"),
+    ("together", "Together AI"), ("moonshotai", "Moonshot (Kimi)"), ("zai", "Z.ai coding plan"),
+    ("minimax", "MiniMax"), ("huggingface", "Hugging Face"), ("vercel-ai-gateway", "Vercel AI Gateway"),
+    ("nvidia", "NVIDIA NIM"), ("anthropic", "Anthropic"), ("openai", "OpenAI"),
+]
 
 
 def norm_kind(kind):
@@ -635,6 +668,23 @@ def acc_kind(name):
 def acc_label(name):
     p = acc_dir(name) / "label"
     return p.read_text().strip() if p.exists() else ""
+
+
+def acc_meta(name, key):
+    """provider (PROVIDERS id) · pi_provider · auth (oauth | key), written by `hx auth add`."""
+    p = acc_dir(name) / key
+    return p.read_text().strip() if p.exists() else ""
+
+
+def acc_key_path(name):
+    return acc_dir(name) / "api_key"
+
+
+def write_secret(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
 
 
 def parse_model(model):
@@ -674,6 +724,8 @@ def account_env(cfg, name):
     if kind == "claude":
         env["CLAUDE_CONFIG_DIR"] = str(d)
         env.pop("CLAUDECODE", None)  # set when hx itself was started from a Claude Code session
+        if acc_key_path(name).exists():
+            env["ANTHROPIC_API_KEY"] = acc_key_path(name).read_text().strip()
     elif kind == "codex":
         env["CODEX_HOME"] = str(d)
     elif kind == "opencode":
@@ -708,25 +760,92 @@ def agent_cmd(cfg, model, prompt, wt):
     die(f"unknown agent '{kind}'")
 
 
-def agent_login(cfg, name):
-    """Interactive sign-in for the account's agent CLI."""
-    kind = acc_kind(name)
+def type_into(argv, env, text, cwd=None, delay=2.5):
+    """Run an interactive CLI in this terminal and type `text` into it once it is up (pi's /login <provider>)."""
+    if WIN:
+        print(f"type {C['B']}{text.strip()}{C['0']} when it is up")
+        return subprocess.call(argv, env=env, cwd=cwd)
+    import pty
+    import struct
+    import termios
+    size = shutil.get_terminal_size()
+    t0, state = time.time(), {"fd": None, "last": time.time()}
+
+    def typist():
+        # once the CLI has drawn its screen and gone quiet for a moment, type the text
+        while time.time() - t0 < 30:
+            time.sleep(0.2)
+            if state["fd"] is not None and time.time() - t0 > delay and time.time() - state["last"] > 0.8:
+                try:
+                    os.write(state["fd"], text.encode())
+                except OSError:
+                    pass
+                return
+
+    def master_read(fd):
+        if state["fd"] is None:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
+            state["fd"] = fd
+            threading.Thread(target=typist, daemon=True).start()
+        data = os.read(fd, 4096)
+        state["last"] = time.time()
+        return data
+    saved, here = dict(os.environ), os.getcwd()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        if cwd:
+            os.chdir(cwd)
+        return pty.spawn(argv, master_read)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        os.chdir(here)
+
+
+def ask_secret(prompt):
+    import getpass
+    try:
+        v = getpass.getpass(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        die("cancelled")
+    if not v:
+        die("no key entered")
+    return v
+
+
+def agent_login(cfg, name, key=None):
+    """Sign-in for the account: OAuth in the CLI's own flow, or store an API key where that CLI reads it."""
+    kind, auth, pprov = acc_kind(name), acc_meta(name, "auth") or "oauth", acc_meta(name, "pi_provider")
     env, b = account_env(cfg, name), agent_bin(cfg, kind)
+    if auth == "key":
+        key = key or ask_secret("API key (input hidden): ")
+        if kind == "claude":
+            write_secret(acc_key_path(name), key)
+        elif kind == "codex":
+            r = subprocess.run([b, "login", "--with-api-key"], input=key, text=True, env=env)
+            return r.returncode
+        elif kind == "pi":
+            p = acc_dir(name) / "pi" / "auth.json"
+            data = read_json(p, {}) or {}
+            data[pprov] = {"type": "api_key", "key": key}
+            write_secret(p, json.dumps(data, indent=2))
+        return 0
     if kind == "antigravity":
-        home = acc_home(name)
-        print("agy will open the Google sign-in. Use the account you want for this slot.")
+        print("agy opens the Google sign-in. Use the account you want for this slot.")
         print(f"After it shows the prompt, exit with {C['B']}/exit{C['0']} or Ctrl+C twice.\n")
-        return subprocess.call([b], env=env, cwd=str(home))
+        return subprocess.call([b], env=env, cwd=str(acc_home(name)))
     if kind == "claude":
         label = acc_label(name)
-        return subprocess.call([b, "auth", "login"] + (["--email", label] if "@" in label else []), env=env)
+        return subprocess.call([b, "auth", "login", "--claudeai"] + (["--email", label] if "@" in label else []), env=env)
     if kind == "codex":
         return subprocess.call([b, "login"], env=env)
     if kind == "opencode":
         return subprocess.call([b, "auth", "login"], env=env)
     if kind == "pi":
-        print(f"pi opens. Type {C['B']}/login{C['0']}, finish the sign-in, then {C['B']}/exit{C['0']}.\n")
-        return subprocess.call([b], env=env, cwd=str(acc_dir(name)))
+        print(f"pi opens on its sign-in for {C['B']}{pprov}{C['0']}. Finish it in the browser, then type "
+              f"{C['B']}/exit{C['0']} (if the sign-in doesn't appear, type /login {pprov}).\n")
+        return type_into([b], env, f"/login {pprov}\r", cwd=str(acc_dir(name)))
     die(f"unknown agent '{kind}'")
 
 
@@ -740,6 +859,8 @@ def agent_signed_in(cfg, name, timeout=40):
                                capture_output=True, text=True, timeout=timeout)
             return r.returncode == 0 and "sign in" not in (r.stdout + r.stderr).lower()
         if kind == "claude":
+            if acc_key_path(name).exists():
+                return True  # API key: `hx auth test` makes the real check
             r = subprocess.run([b, "auth", "status"], env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=timeout)
             return bool(re.search(r'"loggedIn":\s*true', r.stdout))
@@ -751,9 +872,13 @@ def agent_signed_in(cfg, name, timeout=40):
             p = acc_dir(name) / "opencode" / "data" / "opencode" / "auth.json"
             return p.exists() and len(read_json(p, {}) or {}) > 0
         if kind == "pi":
-            r = subprocess.run([b, "--list-models", "--offline"], env=env, stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=timeout)
-            return r.returncode == 0 and "no models available" not in (r.stdout + r.stderr).lower()
+            prov = acc_meta(name, "pi_provider")
+            cmd = [b, "auth", "check", "--json"] + (["--provider", prov] if prov else [])
+            if not prov:  # set up by hand: any provider pi can list a model for
+                cmd = [b, "--list-models", "--offline"]
+            r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            out = (r.stdout + r.stderr).lower()
+            return r.returncode == 0 and "no models available" not in out and '"not_ready"' not in out
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return False
     return False
@@ -815,16 +940,26 @@ def acc_entry(st, name):
     return e
 
 
+def account_runs(name, model):
+    """The account's CLI matches the model, and for pi models ('pi:<provider>/<id>') so does its provider."""
+    kind, mid = parse_model(model)
+    if acc_kind(name) != kind:
+        return False
+    prov = acc_meta(name, "pi_provider")
+    if kind == "pi" and prov and "/" in mid:
+        return mid.split("/", 1)[0] == prov
+    return True
+
+
 def acquire_account(cfg, model, exclude=()):
     """Pick the least-used signed-in account of the model's agent for this model family.
     Returns (name, wait_until)."""
     fam = model_family(model)
-    kind = parse_model(model)[0]
     with flock(ACC_LOCK):
         st = acc_state_load()
         best, best_key, earliest = None, None, None
         for a in cfg["accounts"]:
-            if a in exclude or acc_kind(a) != kind or not (acc_dir(a) / "authed").exists():
+            if a in exclude or not account_runs(a, model) or not (acc_dir(a) / "authed").exists():
                 continue
             e = acc_entry(st, a)
             cd = e["cooldown"].get(fam, 0)
@@ -881,16 +1016,17 @@ def available_models(cfg, max_age=6 * 3600):
     return set(c["models"]) if c.get("models") else None
 
 
-def model_usable(cfg, model, avail=None, kinds=None):
-    """A signed-in account of the model's agent exists (and agy offers it, for Antigravity models)."""
+def model_usable(cfg, model, avail=None, ready=None):
+    """A signed-in account can run the model (and agy offers it, for Antigravity models)."""
     kind, mid = parse_model(model)
-    if kinds is not None and kind not in kinds:
+    if ready is not None and not any(account_runs(a, model) for a in ready):
         return False
     return kind != "antigravity" or avail is None or mid in avail
 
 
 def ready_kinds(cfg):
-    return {acc_kind(a) for a in cfg["accounts"] if (acc_dir(a) / "authed").exists()}
+    """Signed-in accounts."""
+    return [a for a in cfg["accounts"] if (acc_dir(a) / "authed").exists()]
 
 
 def tier_chain(cfg, tier):
@@ -2023,7 +2159,7 @@ def cmd_models(a):
 
     def show(m):
         kind, mid = parse_model(m)
-        if kind not in kinds:
+        if not any(account_runs(x, m) for x in kinds):
             return f"{C['d']}{m} (no {kind} account){C['0']}"
         if kind == "antigravity" and avail is not None and mid not in avail:
             return f"{C['d']}{m} (not offered){C['0']}"
@@ -2075,16 +2211,21 @@ def auth_status(cfg):
         state = (C['g'] + '✓ signed-in') if ok else (C['y'] + '⚠ blocked') if blocked.exists() \
             else (C['r'] + '✗ not signed-in')
         extra = f"  ({blocked.read_text().strip()} → hx auth test {name})" if blocked.exists() else ""
-        print(f"  {name:<6} {acc_kind(name):<12} {state}{C['0']} {acc_label(name)}{extra}")
+        prov = next((p["title"] for p in PROVIDERS if p["id"] == acc_meta(name, "provider")), "")
+        prov = prov or ("Google · Antigravity" if acc_kind(name) == "antigravity" else acc_kind(name))
+        pp = acc_meta(name, "pi_provider")
+        prov += f" ({pp})" if pp and acc_kind(name) == "pi" and prov.startswith("Other") else ""
+        print(f"  {name:<6} {prov:<28} {state}{C['0']} {acc_label(name)}{extra}")
     if not cfg["accounts"]:
         print("  no accounts — add one with `hx auth add`")
 
 
-def auth_login(cfg, name):
+def auth_login(cfg, name, key=None):
     kind = acc_kind(name)
-    print(f"{C['B']}Signing in '{name}'{C['0']} · {AGENTS[kind]['title']} · {AGENTS[kind]['login']}")
+    how = "API key" if acc_meta(name, "auth") == "key" else AGENTS[kind]["login"]
+    print(f"{C['B']}Signing in '{name}'{C['0']} · {AGENTS[kind]['title']} · {how}")
     print(f"{C['d']}sign-in is kept in {acc_dir(name)}{C['0']}")
-    agent_login(cfg, name)
+    agent_login(cfg, name, key)
     print("\nverifying…")
     if check_auth(cfg, name):
         print(f"{C['g']}✓ {name} signed in — stored permanently, no re-login needed.{C['0']}")
@@ -2096,7 +2237,7 @@ def auth_login(cfg, name):
 def auth_test(cfg, name, model=None):
     """A real tiny request: catches what a sign-in check can't (account verification, quota)."""
     kind = acc_kind(name)
-    model = model or AGENT_TEST_MODEL.get(kind, "default")
+    model = model or acc_meta(name, "test_model") or AGENT_TEST_MODEL.get(kind, "default")
     full = model if parse_model(model)[0] == kind and ":" in model else (model if kind == "antigravity" else f"{kind}:{model}")
     scratch = acc_dir(name) / "test"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -2119,66 +2260,161 @@ def auth_test(cfg, name, model=None):
     print(out.strip()[-3000:])
     if kind_err == "account":
         block_account(name, "needs verification/sign-in")
-        print(f"\n{C['y']}→ finish the sign-in / verification shown above, then run `hx auth test {name}` again.{C['0']}")
+        if acc_meta(name, "auth") == "key":
+            print(f"\n{C['y']}→ the API key was refused — enter a new one with `hx auth login {name}`{C['0']}")
+        else:
+            print(f"\n{C['y']}→ finish the sign-in / verification shown above, then run `hx auth test {name}` again.{C['0']}")
     else:
         print(f"\n{C['y']}→ {kind_err} error (not an account problem){C['0']}")
     return False
 
 
-def auth_add(cfg, a):
-    """Guided setup: pick the agent, install it if needed, sign in, test, and offer it to the tiers."""
+def pick(title, items):
+    """Choose from [(label, detail)] with ↑↓ + type-to-search (like opencode / pi); numbered list without a TTY
+    or on Windows. Returns the index."""
+    if WIN or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"{C['B']}{title}{C['0']}")
+        for i, (label, detail) in enumerate(items, 1):
+            print(f"  {i}) {label}  {C['d']}{detail}{C['0']}")
+        while True:
+            ans = ask("number: ")
+            if ans.isdigit() and 1 <= int(ans) <= len(items):
+                return int(ans) - 1
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    width = shutil.get_terminal_size().columns - 2
+    query, cur, drawn, result = "", 0, 0, None
+
+    def matches():
+        q = query.lower().split()
+        return [i for i, (l, d) in enumerate(items) if all(w in f"{l} {d}".lower() for w in q)]
+
+    def clip(text, n):
+        return text if len(text) <= n else text[:max(n - 1, 0)] + "…"
+
+    def draw():
+        nonlocal drawn
+        vis = matches()
+        rows = [f"{C['B']}{title}{C['0']}  {C['d']}↑↓ move · type to search · enter select · esc cancel{C['0']}",
+                f"  {C['d']}search:{C['0']} {query}"]
+        top = max(0, min(cur - 7, len(vis) - 14))
+        pad = min(max((len(l) for l, _ in items), default=0), width // 2)
+        for j, i in enumerate(vis[top:top + 14], top):
+            label, detail = items[i]
+            lab = clip(label, width - 4).ljust(pad)
+            det = clip(detail, max(width - 6 - len(lab), 0))
+            rows.append((f"{C['c']}❯ {lab}{C['0']}" if j == cur else f"  {lab}") + (f"  {C['d']}{det}{C['0']}" if det else ""))
+        if not vis:
+            rows.append(f"  {C['d']}no match{C['0']}")
+        sys.stdout.write((f"\x1b[{drawn}F" if drawn else "") + "\x1b[J" + "\r\n".join(rows) + "\r\n")
+        sys.stdout.flush()
+        drawn = len(rows)
+
+    def key():
+        b = os.read(fd, 1)
+        if b == b"\x1b":
+            import select
+            if select.select([fd], [], [], 0.05)[0]:
+                return b + os.read(fd, 2)
+            return b
+        if b and b[0] >= 0xC0:  # rest of a UTF-8 character (Korean search terms)
+            more = 1 if b[0] < 0xE0 else 2 if b[0] < 0xF0 else 3
+            b += os.read(fd, more)
+        return b
+
+    try:
+        tty.setraw(fd)
+        draw()
+        while True:
+            k = key()
+            vis = matches()
+            if k in (b"\r", b"\n"):
+                if vis:
+                    result = vis[cur]
+                    break
+            elif k in (b"\x1b", b"\x03"):
+                break
+            elif k in (b"\x1b[A", b"\x10"):
+                cur = max(cur - 1, 0)
+            elif k in (b"\x1b[B", b"\x0e"):
+                cur = min(cur + 1, max(len(vis) - 1, 0))
+            elif k in (b"\x7f", b"\x08"):
+                query, cur = query[:-1], 0
+            elif not k.startswith(b"\x1b") and k >= b" ":
+                query, cur = query + k.decode(errors="ignore"), 0
+            draw()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    sys.stdout.write(f"\x1b[{drawn}F\x1b[J")
+    if result is None:
+        die("cancelled")
+    print(f"{C['B']}{title}{C['0']} {C['g']}{items[result][0]}{C['0']}")
+    return result
+
+
+def pick_via(cfg, prov):
+    """First installed CLI that can sign in to this provider; offer to install the preferred one."""
+    for k in prov["via"]:
+        if agent_installed(cfg, k):
+            return k
+    want = prov["via"][0]
+    print(f"{prov['title']} runs through {AGENTS[want]['title']}, which is not installed. Install command:\n"
+          f"  {AGENTS[want]['install']}")
+    if sys.stdin.isatty() and want != "antigravity" and ask("install it now? [y/N] ").lower() in ("y", "yes"):
+        subprocess.call(AGENTS[want]["install"], shell=True)
+        if agent_installed(cfg, want):
+            return want
+    die(f"install {AGENTS[want]['title']} first, then run `hx auth add` again")
+
+
+def pi_models(cfg, name):
+    """[(id, detail)] from `pi --list-models <provider>` for the account."""
+    prov = acc_meta(name, "pi_provider")
+    r = subprocess.run([agent_bin(cfg, "pi"), "--list-models"] + ([prov] if prov else []), env=account_env(cfg, name),
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    out = []
+    for line in r.stdout.splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 2 and (not prov or f[0] == prov):
+            out.append((f"{f[0]}/{f[1]}", " ".join(f[2:])))
+    return out
+
+
+def offer_tiers(cfg, a, name):
+    """Put the new account's models into the tiers (appended = used after the current ones)."""
+    kind = acc_kind(name)
+    if kind == "antigravity":
+        return  # Antigravity models are already there
     tty = sys.stdin.isatty()
-    kinds = list(AGENTS)
-    kind = norm_kind(a.kind) if a.kind else None
-    if not kind:
-        if not tty:
-            die("this needs an interactive terminal (sign-in opens a browser / prompts) — run `hx auth add` in "
-                f"Terminal, or pick the agent up front: hx auth add --kind <{' | '.join(kinds)}>")
-        print(f"{C['B']}Which agent is the new account for?{C['0']}")
-        for i, k in enumerate(kinds, 1):
-            have = sum(1 for x in cfg["accounts"] if acc_kind(x) == k)
-            inst = f"{C['g']}installed{C['0']}" if agent_installed(cfg, k) else f"{C['d']}not installed{C['0']}"
-            print(f"  {i}) {k:<12} {AGENTS[k]['title']:<22} {AGENTS[k]['login']:<38} {inst}"
-                  + (f"  · {have} account(s)" if have else ""))
-        ans = ""
-        while not ans:
-            ans = ask("number or name: ")
-        kind = kinds[int(ans) - 1] if ans.isdigit() and 1 <= int(ans) <= len(kinds) else norm_kind(ans)
-    if kind not in AGENTS:
-        die(f"unknown agent '{kind}' (have: {', '.join(kinds)})")
-    if not agent_installed(cfg, kind):
-        print(f"{AGENTS[kind]['title']} is not installed. Install command:\n  {AGENTS[kind]['install']}")
-        if tty and kind != "antigravity" and ask("install it now? [y/N] ").lower() in ("y", "yes"):
-            subprocess.call(AGENTS[kind]["install"], shell=True)
-        if not agent_installed(cfg, kind):
-            die(f"install {AGENTS[kind]['title']} first, then run `hx auth add --kind {kind}` again")
-    name = a.name or next_acc_name(cfg)
-    if name.isdigit():
-        name = f"acc{name}"
-    if name in cfg["accounts"]:
-        die(f"{name} already exists — `hx auth login {name}` signs it in again")
-    label = a.label if a.label is not None else (ask("label (e.g. the account's email, optional): ") if tty else "")
-    acc_dir(name).mkdir(parents=True, exist_ok=True)
-    (acc_dir(name) / "kind").write_text(kind)
-    if label:
-        (acc_dir(name) / "label").write_text(label)
-    save_accounts(cfg["accounts"] + [name])
-    cfg = load_config()
-    print(f"\n{C['g']}added {name}{C['0']} ({kind}{', ' + label if label else ''})\n")
-    if not auth_login(cfg, name):
-        return
-    auth_test(cfg, name)
-    suggest = AGENT_TIER_MODELS.get(kind, {})
-    if not suggest:
-        return  # Antigravity models are already in the tiers
-    tiers = cfg["tiers"]
     picked = [x.strip() for x in a.tiers.split(",")] if a.tiers is not None else None
+    tiers = cfg["tiers"]
+    if kind == "pi":
+        models = pi_models(cfg, name)
+        if not models:
+            print(f"{C['y']}pi lists no models for this account yet — add `pi:<provider>/<model>` to the tiers by hand{C['0']}")
+            return
+        suggest = {}
+        for tier in tiers:
+            if picked is not None and tier not in picked:
+                continue
+            if picked is None and not tty:
+                continue
+            opts = [("(don't use in this tier)", "")] + models
+            i = pick(f"{tier} tier — model for {name}:", opts)
+            if i:
+                suggest[tier] = models[i - 1][0]
+    else:
+        suggest = AGENT_TIER_MODELS.get(kind, {})
     changed = False
     for tier, m in suggest.items():
         mid = f"{kind}:{m}"
         if tier not in tiers or mid in tiers[tier]:
             continue
-        if picked is None and tty:
+        if kind == "pi":
+            use = True  # chosen above
+        elif picked is None and tty:
             use = ask(f"use {mid} in the {tier} tier (after the current models)? [Y/n] ").lower() not in ("n", "no")
         else:
             use = picked is not None and tier in picked
@@ -2193,6 +2429,67 @@ def auth_add(cfg, a):
         for k, v in tiers.items():
             print(f"  {k:<7} → {' → '.join(v)}")
         print(f"{C['d']}reorder them in {CONFIG_PATH} (earlier = preferred){C['0']}")
+
+
+def auth_add(cfg, a):
+    """Add a worker account the way opencode / pi do it: pick the service, then sign in (OAuth or API key)."""
+    tty = sys.stdin.isatty()
+    by_id = {p["id"]: p for p in PROVIDERS}
+    if a.provider:
+        prov = by_id.get(a.provider) or die(f"unknown provider '{a.provider}' (have: {', '.join(by_id)})")
+    elif a.kind:  # older spelling: --kind <cli>
+        k = norm_kind(a.kind)
+        prov = next((p for p in PROVIDERS if p["via"][0] == k), None) or die(f"unknown agent '{a.kind}'")
+    else:
+        if not tty:
+            die("this needs an interactive terminal (sign-in opens a browser / prompts) — run `hx auth add` in "
+                f"Terminal, or name it up front: hx auth add --provider <{' | '.join(by_id)}>")
+
+        def detail(p):
+            have = sum(1 for x in cfg["accounts"] if acc_meta(x, "provider") == p["id"]
+                       or (p["id"] == "antigravity" and acc_kind(x) == "antigravity"))
+            via = next((k for k in p["via"] if agent_installed(cfg, k)), None)
+            tool = f"via {AGENTS[via]['bin']}" if via else f"needs {AGENTS[p['via'][0]]['bin']}"
+            return f"{p['note']} · {tool}" + (f" · {have} account(s)" if have else "")
+        prov = PROVIDERS[pick("Add a worker account — select provider", [(p["title"], detail(p)) for p in PROVIDERS])]
+    kind = norm_kind(a.via) if a.via else pick_via(cfg, prov)
+    if kind not in prov["via"]:
+        die(f"{prov['title']} can't run through {kind} (only {', '.join(prov['via'])})")
+    pprov = prov.get("pi", "")
+    if prov["id"] == "api-key":
+        if a.pi_provider:
+            pprov = a.pi_provider
+        elif tty:
+            pprov = PI_KEY_PROVIDERS[pick("API key for", [(n, pid) for pid, n in PI_KEY_PROVIDERS])][0]
+        else:
+            die("--pi-provider is required for --provider api-key")
+    name = a.name or next_acc_name(cfg)
+    if name.isdigit():
+        name = f"acc{name}"
+    if name in cfg["accounts"]:
+        die(f"{name} already exists — `hx auth login {name}` signs it in again")
+    label = a.label if a.label is not None else (ask("label (e.g. the account's email, optional): ") if tty else "")
+    key = None
+    if prov["auth"] == "key":
+        key = os.environ.get("HX_API_KEY") or (ask_secret("API key (input hidden): ") if tty else
+                                                die("set HX_API_KEY to pass the key without a terminal"))
+    acc_dir(name).mkdir(parents=True, exist_ok=True)
+    for f, v in (("kind", kind), ("provider", prov["id"]), ("pi_provider", pprov), ("auth", prov["auth"]),
+                 ("label", label)):
+        if v:
+            (acc_dir(name) / f).write_text(v)
+    save_accounts(cfg["accounts"] + [name])
+    cfg = load_config()
+    print(f"\n{C['g']}added {name}{C['0']} · {prov['title']} via {AGENTS[kind]['title']}"
+          f"{' · ' + pprov if pprov and kind == 'pi' else ''}{' · ' + label if label else ''}\n")
+    if not auth_login(cfg, name, key):
+        return
+    if kind == "pi":
+        models = pi_models(cfg, name)
+        if models:
+            (acc_dir(name) / "test_model").write_text(f"pi:{models[0][0]}")
+    auth_test(cfg, name)
+    offer_tiers(cfg, a, name)
 
 
 def auth_logout(cfg, name):
@@ -2619,7 +2916,10 @@ def main():
     p = add("auth", cmd_auth, "worker accounts: add | status | login | test | logout | remove | renumber")
     p.add_argument("action", choices=["add", "status", "login", "test", "logout", "remove", "renumber"])
     p.add_argument("name", nargs="?", help="account (acc1 …); `add` picks the next free one")
-    p.add_argument("--kind", help="agent for `add`: " + " | ".join(AGENTS))
+    p.add_argument("--provider", help="`add`: " + " | ".join(x["id"] for x in PROVIDERS))
+    p.add_argument("--via", help="`add`: CLI to run it with when several can (" + " | ".join(AGENTS) + ")")
+    p.add_argument("--pi-provider", help="`add --provider api-key`: pi provider id (google, deepseek, …)")
+    p.add_argument("--kind", help=argparse.SUPPRESS)
     p.add_argument("--label", help="note, e.g. the email of this account")
     p.add_argument("--tiers", help="`add`: tiers to use the new agent in, e.g. hard,normal ('' = none)")
     p.add_argument("--model", help="model for `auth test`")
