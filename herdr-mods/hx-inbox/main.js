@@ -108,7 +108,7 @@ export default class HxInbox extends View {
       .child(v_flex().flex_1().min_w(0)
         .child(div().text_size(10.5).font_semibold().text_color(it.color).child(it.tag))
         .child(div().text_size(12).truncate().text_color(t.foreground).child(it.text))));
-    return v_flex().size_full().min_h(0)
+    return v_flex().size_full().min_h(0).border_t(1).border_color(t.border)
       .child(head)
       .child(n
         ? v_flex().id("hx-inbox-list").flex_1().min_h(0).px(8).overflow_y_scrollbar().children(rows)

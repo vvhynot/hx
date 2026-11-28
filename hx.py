@@ -2787,6 +2787,22 @@ def claude_usage(name):
     return data
 
 
+def renew_agy_token(name):
+    """Renew an Antigravity account's access token by listing models (agy refreshes its sign-in on start; no
+    model request, no quota). At most once per 5 minutes per account. True when it ran."""
+    mark = acc_dir(name) / "renewed_at"
+    if now() - read_json(mark, {}).get("at", 0) < 300:
+        return False
+    write_json(mark, {"at": now()})
+    try:
+        cfg = load_config()
+        subprocess.run([cfg["agy_path"], "models"], env=agy_env(cfg, name), stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=45)
+    except (OSError, subprocess.SubprocessError, KeyError):
+        return False
+    return True
+
+
 def agy_usage(name):
     """Antigravity quota per model family: gem = Google's own models, tp = third-party (Claude / GPT-OSS).
     Uses the account's own sign-in token against Cloud Code's fetchAvailableModels (what agy itself does);
@@ -2817,6 +2833,9 @@ def agy_usage(name):
     try:
         exp = datetime.datetime.fromisoformat(t["expiry"]).timestamp()
         if exp < now():
+            # the access token lives ~1h and is renewed when agy runs; `agy models` does that without a model call
+            if renew_agy_token(name):
+                return agy_usage(name)
             return {"error": "token expired"}
         hdr = "\n".join([f"Authorization: Bearer {t['access_token']}", "Content-Type: application/json",
                          # the quota service hides the Gemini group from clients that look old (< 2.6.0), so

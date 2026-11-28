@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config" / "herdr-app")
-MODS = ("hx-inbox", "hx-inbox-act", "hx-usage")
+MODS = ("hx-inbox", "hx-inbox-act", "hx-usage", "hx-screens")
 NO_SWITCH = "--no-switch" in sys.argv
 
 
@@ -51,8 +51,9 @@ def main():
     for m in MODS:
         dst = HOME / "mods" / m
         dst.mkdir(parents=True, exist_ok=True)
-        for f in ("main.js", "mod.json"):
-            shutil.copyfile(HERE / m / f, dst / f)
+        for f in ("main.js", "mod.json", "shot.py"):
+            if (HERE / m / f).exists():
+                shutil.copyfile(HERE / m / f, dst / f)
         print("mod", m, "->", dst)
 
     layout = HOME / "layouts" / "hx-main.json"
@@ -80,7 +81,11 @@ def main():
     if body is not None and find(d, "usage-panel") is None:
         ids = [c.get("id") for c in body["children"]]
         body["children"].insert(ids.index("panel") + 1 if "panel" in ids else len(ids), {
-            "id": "usage-panel", "type": "block", "content": {"mod": "hx-usage"}, "size": {"px": 300}, "min": 240, "max": 520})
+            "id": "usage-panel", "type": "block", "content": {"mod": "hx-usage"}, "size": {"px": 225}, "min": 170, "max": 520})
+    if body is not None and find(d, "screens-panel") is None:
+        ids = [c.get("id") for c in body["children"]]
+        body["children"].insert(ids.index("usage-panel") + 1 if "usage-panel" in ids else len(ids), {
+            "id": "screens-panel", "type": "block", "content": {"mod": "hx-screens"}, "size": {"px": 340}, "min": 240, "max": 700})
     with open(layout, "w", encoding="utf-8", newline="\n") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
     print("layout", layout)

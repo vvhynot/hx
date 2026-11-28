@@ -14,6 +14,10 @@ const until = (iso, now) => {
 };
 const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : "");
 
+// the leader runs on one computer; another computer only has an old copy of its login, so prefer a fresh value
+const fresh = (u) => u && !u.stale && !u.error;
+const pickLeader = (a, b) => (fresh(b) ? b : fresh(a) ? a : b ?? a);
+
 export default class HxUsage extends View {
   init(_props, cx) {
     this.data = null;
@@ -57,7 +61,7 @@ export default class HxUsage extends View {
           errs.push(`${sp.name}: ${String(e).slice(0, 70)}`);
         }
       }
-      if (local) data = { ...(data ?? local), accounts: local.accounts, now: local.now, leader_claude: local.leader_claude ?? data?.leader_claude };
+      if (local) data = { ...(data ?? local), accounts: local.accounts, now: local.now, leader_claude: pickLeader(local.leader_claude, data?.leader_claude) };
       if (data) this.data = data;
       this.err = data ? "" : errs.join(" | ") || "No hx space found";
       this.busy = false;
@@ -90,7 +94,7 @@ export default class HxUsage extends View {
       if (a.kind === "claude") {
         const u = a.usage?.[win];
         const note = a.usage?.error === "token expired" ? "Token expired (renews when it runs)"
-          : u ? (a.usage.stale ? `Previous value · ${reset(u.resets_at)}` : reset(u.resets_at)) : "Lookup failed";
+          : u ? (a.usage.stale ? ["Previous value", reset(u.resets_at)].filter(Boolean).join(" · ") : reset(u.resets_at)) : "Lookup failed";
         return [bar(k, "Claude", u?.pct ?? null, note)];
       }
       const g = a.agy ?? {};
@@ -129,7 +133,7 @@ export default class HxUsage extends View {
         .child("↻"))
       .when(this.busy, (el) => el.child(div().frames(SPIN, 80)));
 
-    return v_flex().size_full().min_h(0)
+    return v_flex().size_full().min_h(0).border_t(1).border_color(t.border)
       .child(h_flex().h(36).px(14).flex_none().items_center().gap(8)
         .child(div().text_size(11).font_semibold().text_color(t.dim).child("Usage"))
         .child(div().flex_1())
