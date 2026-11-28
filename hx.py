@@ -92,8 +92,11 @@ DEFAULT_CONFIG = {
     "tiers": {
         "hard": ["claude-opus-5-5-high", "gemini-4-carbon-high", "claude:opus", "gemini-4-neon-high",
                  "gemini-4-hydrogen-xhigh"],
-        "normal": ["claude-sonnet-5-5-medium", "claude:sonnet@medium", "gemini-4-hydrogen-high"],
+        # Hydrogen is Sonnet-class and the Plus/Free accounts have plenty of it: normal work and research go
+        # there first, Claude is the fallback
+        "normal": ["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium", "claude:sonnet@medium"],
         "easy": ["gemini-4-hydrogen-low", "claude:haiku"],
+        "research": ["gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "claude:sonnet@medium"],
     },
     # used only when every account is out of quota for all of a tier's models
     "fallback_models": ["claude:sonnet"],
@@ -3843,7 +3846,7 @@ def main():
     p.add_argument("-i", "--issue", type=int, help="use an existing GitHub issue as the task")
     p.add_argument("--backlog", action="store_true", help="create but don't start (hx start later)")
     p.add_argument("--no-issue", action="store_true", help="don't create a GitHub issue")
-    p.add_argument("-t", "--tier", default="normal", help="hard | normal | easy")
+    p.add_argument("-t", "--tier", default="normal", help="hard | normal | easy | research (any tier in config)")
     p.add_argument("-m", "--model", help="explicit model, overrides the tier (agy ID or <agent>:<model>)")
     p.add_argument("-w", "--worker", help="pin to a worker (w1..)")
     p.add_argument("-s", "--spec", help="task description text")

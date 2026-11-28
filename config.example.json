@@ -13,13 +13,18 @@
       "gemini-4-hydrogen-xhigh"
     ],
     "normal": [
+      "gemini-4-hydrogen-high",
       "claude-sonnet-5-5-medium",
-      "claude:sonnet@medium",
-      "gemini-4-hydrogen-high"
+      "claude:sonnet@medium"
     ],
     "easy": [
       "gemini-4-hydrogen-low",
       "claude:haiku"
+    ],
+    "research": [
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-medium",
+      "claude:sonnet@medium"
     ]
   },
   "fallback_models": [

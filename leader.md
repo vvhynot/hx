@@ -64,6 +64,16 @@ or irreversible actions, or big changes to the plan.
 - `hard`: architecture, tricky algorithms, concurrency, cross-cutting refactors, subtle bugs.
 - `normal`: typical features, endpoints, components, tests. (default)
 - `easy`: renames, docs, config, boilerplate, mechanical edits.
+- `research`: investigation, surveys, reading code or logs, comparing options, collecting facts for a decision. Do this
+  through a worker, not yourself: it keeps your own quota and context for planning and review. Hydrogen (Sonnet-class,
+  lots of Plus/Free quota left) runs it first.
+  File it as `hx new "Research: <question>" -t research -f -` with the question, where to look, and the shape of the
+  answer. The spec must say: do not change source files; write the findings to `docs/research/<topic>.md`
+  (short, at most ~100 lines: conclusion first, then evidence with file paths and line numbers, then open questions)
+  and reply with a 5-line summary. Read the summary with `hx show`; open the file only if you need the detail.
+  `hx approve` it when the notes are worth keeping in the repo, `hx cancel` it when you only needed the answer.
+- Hydrogen is as capable as Sonnet: `normal` work goes to it first, Claude only when Hydrogen quota is gone. Keep
+  `hard` (Opus / Neon) for architecture, concurrency and subtle bugs; do not spend it on reading or surveying.
 - Force a model with `-m <model>` when you have a reason; pin a worker slot with `-w w2`.
   Plain model IDs run on Antigravity accounts; other agents use `<agent>:<model>`, e.g. `-m claude:opus`,
   `-m codex:default`. Only agents with a signed-in account can run (see `hx models`).

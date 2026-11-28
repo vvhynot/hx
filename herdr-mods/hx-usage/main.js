@@ -63,7 +63,19 @@ export default class HxUsage extends View {
           errs.push(`${sp.name}: ${String(e).slice(0, 70)}`);
         }
       }
-      if (local) data = { ...(data ?? local), accounts: local.accounts, now: local.now, leader_claude: pickLeader(local.leader_claude, data?.leader_claude) };
+      if (local) {
+        // the same accounts are signed in on every computer: where this computer's copy of a login is old
+        // (a Claude token only renews when that CLI runs here) use the other computer's fresh numbers
+        const old = (u) => !u || u.stale || u.error;
+        const accounts = local.accounts.map((acc) => {
+          const other = data?.accounts?.find((x) => x.name === acc.name);
+          if (!other) return acc;
+          if (acc.kind === "claude" && old(acc.usage) && !old(other.usage)) return { ...acc, usage: other.usage };
+          if (acc.kind !== "claude" && old(acc.agy) && !old(other.agy)) return { ...acc, agy: other.agy };
+          return acc;
+        });
+        data = { ...(data ?? local), accounts, now: local.now, leader_claude: pickLeader(local.leader_claude, data?.leader_claude) };
+      }
       if (data) this.data = data;
       this.err = data ? "" : errs.join(" | ") || "No hx space found";
       this.busy = false;

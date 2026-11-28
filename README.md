@@ -134,8 +134,9 @@ hx sync                            # PR 머지 여부 바로 확인
 | 난이도 | 기본 순서 | 이유 |
 |---|---|---|
 | hard | Claude Opus 5.5 High → Gemini 4 Carbon High → Claude Opus 5.5 (Claude 구독) → Gemini 4 Neon High → Hydrogen XHigh | 코딩 최상위 두 모델(Opus 5.5 ≈ Carbon)을 서로 다른 할당량(Antigravity Claude / Antigravity Gemini / Claude 구독)으로 번갈아 둬서 어려운 작업이 오래 이어지게 |
-| normal | Claude Sonnet 5.5 Medium (Antigravity Pro) → Claude Sonnet 5.5 Medium (Claude 구독, `claude:sonnet@medium`) → Gemini 4 Hydrogen High | 범위가 정해진 구현은 Sonnet 5.5가 맡고, 두 Claude 할당량이 다 떨어지면 Hydrogen |
+| normal | Gemini 4 Hydrogen High → Claude Sonnet 5.5 Medium (Claude 구독, `claude:sonnet@medium`) → Claude Sonnet 5.5 Medium (Antigravity Pro) | Hydrogen이 Sonnet급이고 Plus/Free 계정 할당량이 넉넉해서 먼저 쓰고, 떨어지면 Claude로 |
 | easy | Gemini 4 Hydrogen Low → Claude Haiku 5.5 (Claude 구독) | 짧고 기계적인 작업 |
+| research | Gemini 4 Hydrogen High → Hydrogen Medium → Claude Sonnet (Claude 구독) | 조사·문헌·로그 분석 같은 읽기 작업. 리더 할당량을 아끼려고 워커(Hydrogen)에게 맡기고, 결과는 `docs/research/<주제>.md` 와 5줄 요약으로 받는다 |
 
 ### 플랜 (계정마다 쓸 수 있는 모델)
 Antigravity는 플랜마다 모델이 다르다 (2026-11-30부터 Free/Plus는 Hydrogen만, Pro는 Neon·Carbon·Hydrogen + Claude 5.5).
