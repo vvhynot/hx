@@ -3,7 +3,7 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, shared, closeOverlay, theme, appHome } from "herdr";
+import { props, shared, closeOverlay, theme, appHome, exec } from "herdr";
 
 const rel = (p) => {
   const h = appHome().split("\\").join("/").replace(/\/$/, "");
@@ -16,12 +16,35 @@ export default class HxScreensView extends View {
   init(_props, cx) {
     this.p = props() ?? {};
     this.handle = cx.focus_handle();
-    cx.timer.every(2000, (cx) => cx.notify());
+    this.full = null; // the sharp capture of this machine; the panel's small one shows until it arrives
+    this.busy = false;
+    this.grab(cx);
+    cx.timer.every(3000, (cx) => { this.grab(cx); cx.notify(); });
+  }
+
+  grab(cx) {
+    const name = this.p.name ?? (shared("hx-screens") ?? []).find((x) => x.path)?.name;
+    if (!name || this.busy) return;
+    this.busy = true;
+    const dir = `${appHome()}/mods/hx-screens`;
+    cx.spawn(async (cx) => {
+      for (const py of ["python", "python3"]) {
+        try {
+          const r = await exec(py, [`${dir}/shot.py`, `${appHome()}/data/hx-screens`, "--full", name], { timeout: 60000 });
+          const got = JSON.parse(r.stdout.slice(r.stdout.indexOf("[")))[0];
+          if (got?.path) this.full = got;
+          break;
+        } catch (_e) { /* try the other interpreter */ }
+      }
+      this.busy = false;
+      cx.notify();
+    });
   }
 
   render() {
     const t = theme();
-    const s = (shared("hx-screens") ?? []).find((x) => x.path && (!this.p.name || x.name === this.p.name)) ?? null;
+    const small = (shared("hx-screens") ?? []).find((x) => x.path && (!this.p.name || x.name === this.p.name)) ?? null;
+    const s = this.full ?? small;
     const close = () => closeOverlay(this.p.overlay);
     return v_flex().id("scr-view").size_full().p(16).gap(10).bg(t.background)
       .child(h_flex().items_center().gap(8)

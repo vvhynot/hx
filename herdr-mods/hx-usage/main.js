@@ -3,7 +3,7 @@
 // Pro: Gemini + third-party (Claude/GPT) bars. Other plans: one bar for everything.
 //   weekly of a non-Pro plan = the cap closest to being reached (the API doesn't split it).
 
-import { View, div } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, exec, theme, window } from "herdr";
 
@@ -18,13 +18,15 @@ const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : "");
 const fresh = (u) => u && !u.stale && !u.error;
 const pickLeader = (a, b) => (fresh(b) ? b : fresh(a) ? a : b ?? a);
 
+const REFRESH_MS = 5 * 60 * 1000; // automatic refresh; the ↻ button refreshes right away
+
 export default class HxUsage extends View {
   init(_props, cx) {
     this.data = null;
     this.err = "";
     this.busy = false;
     this.refresh(cx);
-    cx.timer.every(60000, (cx) => {
+    cx.timer.every(REFRESH_MS, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
     });
@@ -104,7 +106,10 @@ export default class HxUsage extends View {
       }
       // every Antigravity plan reports Gemini and Claude/GPT (third-party) separately, each with a 5h and a weekly cap
       const at = (f) => (win === "h5" ? g[f]?.h5 : g[f]?.week) ?? null;
-      const rs = (f) => reset(win === "h5" ? g[f]?.resets_at : g[f]?.week_resets_at);
+      const rs = (f) => {
+        const r = reset(win === "h5" ? g[f]?.resets_at : g[f]?.week_resets_at);
+        return g.stale ? ["Previous value", r].filter(Boolean).join(" · ") : r;
+      };
       return [bar(`${k}-gem`, "Gemini", at("gem"), rs("gem")), bar(`${k}-tp`, "Third-party", at("tp"), rs("tp"))];
     };
 
@@ -119,6 +124,8 @@ export default class HxUsage extends View {
         const plan = cap(a.plan || a.usage?.plan || "");
         return v_flex().id(`row-${win}-${a.name}`).gap(6)
           .child(h_flex().items_center().gap(8)
+            .child(a.kind === "claude" ? svg("icons/claude.svg").size(14).flex_none().text_color("#D97757")
+              : image("icons/antigravity.svg").w(14).h(14).flex_none()) // full colour: keeps its gradient
             .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(a.name.toUpperCase()))
             .child(div().flex_1())
             .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(plan)))

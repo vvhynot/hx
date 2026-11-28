@@ -2738,7 +2738,7 @@ def leader_usage(repo):
             u = (d.get("message") or {}).get("usage")
             if d.get("type") != "assistant" or not u:
                 continue
-            ts = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+            ts = parse_ts(d["timestamp"])
         except (ValueError, KeyError, AttributeError):
             continue
         n = sum(u.get(k) or 0 for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens"))
@@ -2787,6 +2787,15 @@ def claude_usage(name):
     return data
 
 
+def parse_ts(s):
+    """ISO time -> epoch seconds. Old Pythons (macOS 3.9) only take 3 or 6 fractional digits and no 'Z'."""
+    s = str(s).strip().replace("Z", "+00:00")
+    m = re.match(r"^(.*?T[^.+-]*)(?:\.(\d+))?(.*)$", s)
+    if m:
+        s = m.group(1) + ("." + (m.group(2) + "000000")[:6] if m.group(2) else "") + m.group(3)
+    return datetime.datetime.fromisoformat(s).timestamp()
+
+
 def renew_agy_token(name):
     """Renew an Antigravity account's access token by listing models (agy refreshes its sign-in on start; no
     model request, no quota). At most once per 5 minutes per account. True when it ran."""
@@ -2831,8 +2840,8 @@ def agy_usage(name):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return {"error": "not signed in"}
     try:
-        exp = datetime.datetime.fromisoformat(t["expiry"]).timestamp()
-        if exp < now():
+        exp = parse_ts(t["expiry"])
+        if exp < now() + 120:  # expired, or about to be
             # the access token lives ~1h and is renewed when agy runs; `agy models` does that without a model call
             if renew_agy_token(name):
                 return agy_usage(name)
@@ -2880,7 +2889,11 @@ def agy_usage(name):
         except (ValueError, AttributeError):
             pass  # no summary: the 5h numbers above still stand
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        return c.get("data") or {"error": "unavailable"}
+        old = c.get("data")
+        return dict(old, stale=True) if isinstance(old, dict) and "error" not in old else {"error": "unavailable"}
+    if "gem" not in data and "tp" not in data:  # e.g. 401 answers carry no models: not a result
+        old = c.get("data")
+        return dict(old, stale=True) if isinstance(old, dict) and "error" not in old else {"error": "unavailable"}
     write_json(cache, {"at": now(), "data": data})
     return data
 

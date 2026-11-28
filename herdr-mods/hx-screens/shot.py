@@ -4,8 +4,15 @@ usage: shot.py <out dir>   -> [{"name","path","error"}]   (small JPEGs; names ro
 import base64, json, os, subprocess, sys, time, glob, socket
 
 OUT = sys.argv[1]
+FULL = sys.argv[sys.argv.index("--full") + 1] if "--full" in sys.argv else None  # one machine, big and sharp, for the zoom view
 os.makedirs(OUT, exist_ok=True)
-WIDTH = 720
+for old in glob.glob(os.path.join(OUT, "*-[0-9][0-9][0-9][0-9][0-9][0-9]*.jpg")) + glob.glob(os.path.join(OUT, "*.tmp")):  # leftovers of older versions
+    try:
+        os.remove(old)
+    except OSError:
+        pass
+WIDTH = 1920 if FULL else 720
+QUALITY = 82 if FULL else 55
 WIN_PS = r"""
 Add-Type -AssemblyName System.Drawing,System.Windows.Forms
 Add-Type 'using System.Runtime.InteropServices; public class D{[DllImport("user32.dll")]public static extern bool SetProcessDPIAware();}'
@@ -18,11 +25,11 @@ $t=New-Object System.Drawing.Bitmap %d,$h
 $g2=[System.Drawing.Graphics]::FromImage($t); $g2.InterpolationMode='HighQualityBicubic'; $g2.DrawImage($s,0,0,%d,$h)
 $enc=[System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders()|?{$_.MimeType -eq 'image/jpeg'}
 $p=New-Object System.Drawing.Imaging.EncoderParameters 1
-$p.Param[0]=New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality,[long]55)
+$p.Param[0]=New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality,[long]%d)
 $m=New-Object System.IO.MemoryStream; $t.Save($m,$enc,$p)
 [Convert]::ToBase64String($m.ToArray())
-""" % (WIDTH, WIDTH, WIDTH)
-MAC_SH = ("f=$(mktemp /tmp/hxs.XXXXXX); screencapture -x -t jpg \"$f\" && sips -Z %d -s formatOptions 55 \"$f\" >/dev/null 2>&1; base64 < \"$f\" | tr -d '\n'; rm -f \"$f\"" % WIDTH)
+""" % (WIDTH, WIDTH, WIDTH, QUALITY)
+MAC_SH = ("f=$(mktemp /tmp/hxs.XXXXXX); screencapture -x -t jpg \"$f\" && sips -Z %d -s formatOptions %d \"$f\" >/dev/null 2>&1; base64 < \"$f\" | tr -d '\n'; rm -f \"$f\"" % (WIDTH, QUALITY))
 
 
 def run(cmd, timeout=40):
@@ -69,15 +76,15 @@ def jpeg_size(b):
 
 
 def save(name, data, seq):
-    for old in glob.glob(os.path.join(OUT, name + "-*.jpg")):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
-    p = os.path.join(OUT, f"{name}-{seq}.jpg")
+    """Two files per machine, used in turn (the older one is replaced): the app never holds more than two."""
+    kind = "-full" if FULL else ""
+    cand = [os.path.join(OUT, f"{name}{kind}-{i}.jpg") for i in (0, 1)]
+    p = min(cand, key=lambda c: os.path.getmtime(c) if os.path.exists(c) else 0)
     raw = base64.b64decode(data)
-    with open(p, "wb") as f:
+    tmp = p + ".tmp"
+    with open(tmp, "wb") as f:
         f.write(raw)
+    os.replace(tmp, p)
     return p, jpeg_size(raw)
 
 
@@ -89,7 +96,7 @@ def main():
     try:
         ms = json.loads(run(["hc", "machine", "ls", "--json"], 15) or "{}").get("machines", [])
         for m in ms:
-            if m.get("state") == "connected":
+            if m.get("state") == "connected" and (not FULL or m["name"] == FULL):
                 jobs.append((m["name"], (lambda n=m["name"]: remote(n))))
     except Exception:
         pass

@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config" / "herdr-app")
-MODS = ("hx-inbox", "hx-inbox-act", "hx-usage", "hx-screens")
+MODS = ("hx-inbox", "hx-inbox-act", "hx-usage", "hx-screens", "hx-screens-view")
 NO_SWITCH = "--no-switch" in sys.argv
 
 
@@ -78,20 +78,22 @@ def main():
     if stack is not None:  # an earlier version put it in the Files / Changes stack
         stack["children"] = [c for c in stack["children"] if c.get("id") != "usage"]
         stack["active"] = "files"
-    if body is not None and find(d, "usage-panel") is None:
+    if body is not None and find(d, "right-col") is None:
+        # Screens above Usage in one column on the right of the Files / Changes panel
+        old = [c for c in body["children"] if c.get("id") in ("usage-panel", "screens-panel")]
+        pos = next((k for k, c in enumerate(body["children"]) if c.get("id") == "usage-panel"), None)
+        body["children"] = [c for c in body["children"] if c not in old]
         ids = [c.get("id") for c in body["children"]]
-        body["children"].insert(ids.index("panel") + 1 if "panel" in ids else len(ids), {
-            "id": "usage-panel", "type": "block", "content": {"mod": "hx-usage"}, "size": {"px": 225}, "min": 170, "max": 520})
-    if body is not None and find(d, "screens-panel") is None:
-        ids = [c.get("id") for c in body["children"]]
-        body["children"].insert(ids.index("usage-panel") + 1 if "usage-panel" in ids else len(ids), {
-            "id": "screens-panel", "type": "block", "content": {"mod": "hx-screens"}, "size": {"px": 340}, "min": 240, "max": 700})
+        at = pos if pos is not None else (ids.index("panel") + 1 if "panel" in ids else len(ids))
+        body["children"].insert(at, {"id": "right-col", "type": "column", "size": {"px": 300}, "min": 200, "max": 700, "children": [
+            {"id": "screens-panel", "type": "block", "content": {"mod": "hx-screens", "props": {"width": 272}}, "size": {"px": 190}, "min": 120, "max": 500},
+            {"id": "usage-panel", "type": "block", "content": {"mod": "hx-usage"}, "size": {"weight": 1}}]})
     with open(layout, "w", encoding="utf-8", newline="\n") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
     print("layout", layout)
     if not NO_SWITCH:
         subprocess.run(["herdr-app", "do", "layout.switch", "--name", "hx-main"], capture_output=True, text=True)
-    print("done: the Decisions block is above Agents, Usage is its own panel on the right (layout hx-main; Ctrl+Shift+L cycles layouts)")
+    print("done: the Decisions block is above Agents, Screens above Usage in one column on the right (layout hx-main; Ctrl+Shift+L cycles layouts)")
 
 
 if __name__ == "__main__":
