@@ -25,10 +25,14 @@ export default class HxUsage extends View {
     this.data = null;
     this.err = "";
     this.busy = false;
+    this.lastAt = 0; // ms of the last finished refresh (shown as "Updated HH:MM")
     this.refresh(cx);
-    cx.timer.every(REFRESH_MS, (cx) => {
+    // check often, refresh once REFRESH_MS has passed: a tick skipped while the window was hidden
+    // is made up as soon as it is visible again instead of waiting another full interval
+    cx.timer.every(15000, (cx) => {
       if (window()?.visible === false) return;
-      this.refresh(cx);
+      if (Date.now() - this.lastAt >= REFRESH_MS) this.refresh(cx);
+      else cx.notify(); // keeps the "Updated …" age current
     });
   }
 
@@ -40,6 +44,7 @@ export default class HxUsage extends View {
     const repos = spaces().filter((s) => /^hx ·/.test(s.name) && s.folder);
     const extra = fresh ? ["--fresh"] : [];
     cx.spawn(async (cx) => {
+     try {
       const errs = [];
       let data = null;
       // This computer's own accounts first (the app on a Mac reads the Mac's accounts, on Windows the PC's);
@@ -78,8 +83,13 @@ export default class HxUsage extends View {
       }
       if (data) this.data = data;
       this.err = data ? "" : errs.join(" | ") || "No hx space found";
+     } catch (e) {
+      this.err = `Refresh failed: ${String(e).slice(0, 80)}`;
+     } finally {
       this.busy = false;
+      this.lastAt = Date.now();
       cx.notify();
+     }
     });
   }
 
@@ -156,6 +166,8 @@ export default class HxUsage extends View {
       .child(h_flex().h(36).px(14).flex_none().items_center().gap(8)
         .child(div().text_size(11).font_semibold().text_color(t.dim).child("Usage"))
         .child(div().flex_1())
+        .when(this.lastAt > 0, (el) => el.child(div().text_size(10).text_color(t.dim)
+          .child(`Updated ${new Date(this.lastAt).toTimeString().slice(0, 5)}`)))
         .child(refresh))
       .child(v_flex().id("hx-usage-list").flex_1().min_h(0).px(14).pb(10).gap(8).overflow_y_scrollbar()
         .when(Boolean(d), (el) => el.child(block("h5", "5-hour limit")).child(block("week", "Weekly limit")))
