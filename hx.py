@@ -2980,7 +2980,8 @@ def save_accounts(names):
 
 def next_acc_name(cfg):
     i = 1
-    while f"acc{i}" in cfg["accounts"] or acc_dir(f"acc{i}").exists():
+    # an empty folder is what an add cancelled at a prompt leaves behind: reuse its number
+    while f"acc{i}" in cfg["accounts"] or (acc_dir(f"acc{i}").exists() and any(acc_dir(f"acc{i}").iterdir())):
         i += 1
     return f"acc{i}"
 
@@ -3263,7 +3264,6 @@ def auth_add(cfg, a):
     if prov["auth"] == "key":
         key = os.environ.get("HX_API_KEY") or (ask_secret("API key (input hidden): ") if tty else
                                                 die("set HX_API_KEY to pass the key without a terminal"))
-    acc_dir(name).mkdir(parents=True, exist_ok=True)
     plan = a.plan or ""
     plans = cfg.get("plans", {})
     if not plan and tty and plans:
@@ -3272,6 +3272,7 @@ def auth_add(cfg, a):
         plan = opts[i - 1][0] if i else ""
     if plan and plan not in plans:
         die(f"unknown plan '{plan}' (have: {', '.join(plans)})")
+    acc_dir(name).mkdir(parents=True, exist_ok=True)  # after the prompts: cancelling one leaves nothing
     for f, v in (("kind", kind), ("provider", prov["id"]), ("pi_provider", pprov), ("auth", prov["auth"]),
                  ("label", label), ("plan", plan)):
         if v:
