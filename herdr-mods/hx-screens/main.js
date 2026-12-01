@@ -3,7 +3,7 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, appHome, theme, window, checking, props, setShared, openOverlay } from "herdr";
+import { exec, appHome, theme, window, checking, setShared, openOverlay } from "herdr";
 
 // image() paths are relative to the app home
 const rel = (p) => {
@@ -13,7 +13,6 @@ const rel = (p) => {
 };
 
 const EVERY = 10000;
-const DEFAULT_WIDTH = 296; // the panel is 340 wide minus the padding; the layout block can pass props.width
 
 export default class HxScreens extends View {
   init(_props, cx) {
@@ -52,28 +51,29 @@ export default class HxScreens extends View {
 
   render() {
     const t = theme();
-    const WIDTH = props()?.width ?? DEFAULT_WIDTH;
     const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const refresh = h_flex().id("screens-refresh").size(22).flex_none().items_center().justify_center().rounded(6)
       .text_size(14).text_color(t.dim)
       .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.refresh(cx)).child("↻"))
       .when(this.busy, (el) => el.child(div().frames(SPIN, 80)));
     const zoom = (s) => openOverlay({ mod: "hx-screens-view", kind: "dialog", props: { name: s.name }, width: 1100, height: Math.round(1060 * (s.h || 9) / (s.w || 16)) + 90 });
-    const tile = (s) => v_flex().id(`scr-${s.name}`).flex_none().gap(6).py(8)
-      .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(s.name))
+    // each screen fills its share of the block and follows it when the block is resized:
+    // GPUI draws an image "contain", so it keeps its aspect ratio inside whatever box it gets
+    const tile = (s) => v_flex().id(`scr-${s.name}`).flex_1().min_h(0).w_full().gap(6).py(6)
+      .when(this.shots.length > 1, (el) => el.child(div().flex_none().text_size(12.5).font_semibold().text_color(t.foreground).child(s.name)))
       .child(s.path
-        ? h_flex().id(`zoom-${s.name}`).w(WIDTH).flex_none().cursor_pointer().on_click((_e, cx) => zoom(s))
-          .child(image(rel(s.path)).w(WIDTH).h(Math.round(WIDTH * (s.h || 9) / (s.w || 16))).rounded(6))
+        ? h_flex().id(`zoom-${s.name}`).flex_1().min_h(0).w_full().cursor_pointer().on_click((_e, cx) => zoom(s))
+          .child(image(rel(s.path)).size_full().rounded(6))
         : div().text_size(11).text_color(t.dim).child(
           /could not create image/.test(s.error ?? "") || /no image/.test(s.error ?? "")
             ? "No screenshot. On a Mac, allow Screen Recording for herdr-core / Terminal in System Settings."
             : s.error ?? "No screenshot"));
     return v_flex().size_full().min_h(0)
       .child(h_flex().h(36).px(14).flex_none().items_center().gap(8)
-        .child(div().text_size(11).font_semibold().text_color(t.dim).child("Screens"))
+        .child(div().text_size(11).font_semibold().text_color(t.dim).child(this.shots.length === 1 ? `Screens · ${this.shots[0].name}` : "Screens"))
         .child(div().flex_1())
         .child(refresh))
-      .child(v_flex().id("hx-screens-list").flex_1().min_h(0).px(14).pb(10).gap(8).overflow_y_scrollbar()
+      .child(v_flex().id("hx-screens-list").flex_1().min_h(0).px(14).pb(10).gap(8)
         .children(this.shots.map(tile))
         .when(!this.shots.length && this.busy, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Taking screenshots…")))
         .when(Boolean(this.err), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.err))));
