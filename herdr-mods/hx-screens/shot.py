@@ -76,15 +76,21 @@ def jpeg_size(b):
 
 
 def save(name, data, seq):
-    """Two files per machine, used in turn (the older one is replaced): the app never holds more than two."""
+    """One file per machine, replaced in place. It lives under mods/ because the app reloads an image there when
+    the file changes (elsewhere it keeps showing the first copy it read); not in mods/hx-screens itself, which
+    would reload this mod on every capture."""
     kind = "-full" if FULL else ""
-    cand = [os.path.join(OUT, f"{name}{kind}-{i}.jpg") for i in (0, 1)]
-    p = min(cand, key=lambda c: os.path.getmtime(c) if os.path.exists(c) else 0)
+    p = os.path.join(OUT, f"{name}{kind}.jpg")
     raw = base64.b64decode(data)
     tmp = p + ".tmp"
     with open(tmp, "wb") as f:
         f.write(raw)
     os.replace(tmp, p)
+    for i in (0, 1):  # the two-file scheme this replaced
+        try:
+            os.remove(os.path.join(OUT, f"{name}{kind}-{i}.jpg"))
+        except OSError:
+            pass
     return p, jpeg_size(raw)
 
 

@@ -30,7 +30,7 @@ export default class HxScreensView extends View {
     cx.spawn(async (cx) => {
       for (const py of ["python", "python3"]) {
         try {
-          const r = await exec(py, [`${dir}/shot.py`, `${appHome()}/data/hx-screens`, "--full", name], { timeout: 60000 });
+          const r = await exec(py, [`${dir}/shot.py`, `${appHome()}/mods/hx-screens-data`, "--full", name], { timeout: 60000 });
           const got = JSON.parse(r.stdout.slice(r.stdout.indexOf("[")))[0];
           if (got?.path) this.full = got;
           break;

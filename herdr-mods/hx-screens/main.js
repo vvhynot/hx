@@ -32,7 +32,7 @@ export default class HxScreens extends View {
     this.busy = true;
     cx.notify();
     const dir = `${appHome()}/mods/hx-screens`;
-    const out = `${appHome()}/data/hx-screens`;
+    const out = `${appHome()}/mods/hx-screens-data`;
     cx.spawn(async (cx) => {
       let got = null;
       for (const py of ["python", "python3"]) {
