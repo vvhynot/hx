@@ -70,5 +70,12 @@
         "claude-*"
       ]
     }
-  }
+  },
+  "account_slots": {
+    "claude": 2,
+    "antigravity": 2,
+    "*": 2
+  },
+  "reserve": {},
+  "review_backlog": 4
 }

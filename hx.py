@@ -111,6 +111,13 @@ DEFAULT_CONFIG = {
     },
     "task_timeout": "60m",
     "quota_cooldown_min": 30,
+    # tasks one account runs at once: by account name, else by agent kind ("*" = the rest)
+    "account_slots": {"claude": 2, "antigravity": 2, "*": 2},
+    # leave quota for the leader: an account past these 5h / weekly percentages takes no new task
+    # (e.g. {"acc5": {"h5": 70, "week": 80}} when acc5 is the login the leader runs under)
+    "reserve": {},
+    # pause starting tasks while this many finished ones wait for the leader's review (0 = never)
+    "review_backlog": 4,
     # 503 "no capacity" etc. — not the account's fault: wait and retry
     "capacity_retries": 5,
     "capacity_wait_sec": 60,
@@ -1294,10 +1301,28 @@ def account_runs(name, model, cfg=None):
     return True
 
 
+def account_slots(cfg, name):
+    sl = cfg.get("account_slots") or {}
+    return int(sl.get(name) or sl.get(acc_kind(name)) or sl.get("*") or 0)  # 0 = no limit
+
+
+def over_reserve(cfg, name):
+    """The account is past the share kept for the leader (config: reserve)."""
+    lim = (cfg.get("reserve") or {}).get(name)
+    if not lim or acc_kind(name) != "claude":
+        return False
+    try:
+        u = claude_usage(name) or {}
+    except Exception:
+        return False
+    return any((u.get(w) or {}).get("pct", 0) >= lim[w] for w in ("h5", "week") if w in lim)
+
+
 def acquire_account(cfg, model, exclude=()):
     """Pick the least-used signed-in account of the model's agent for this model family.
     Returns (name, wait_until)."""
     fam = model_family(model)
+    reserved = {a for a in (cfg.get("reserve") or {}) if a in cfg["accounts"] and over_reserve(cfg, a)}
     with flock(ACC_LOCK):
         st = acc_state_load()
         best, best_key, earliest = None, None, None
@@ -1305,6 +1330,12 @@ def acquire_account(cfg, model, exclude=()):
             if a in exclude or not account_runs(a, model, cfg) or not (acc_dir(a) / "authed").exists():
                 continue
             e = acc_entry(st, a)
+            cap = account_slots(cfg, a)
+            if a in reserved or (cap and len(e["inflight"]) >= cap):
+                # full, or the rest is the leader's: try again in a few minutes
+                soon = now() + 300
+                earliest = soon if earliest is None else min(earliest, soon)
+                continue
             cd = e["cooldown"].get(fam, 0)
             if cd > now():
                 earliest = cd if earliest is None else min(earliest, cd)
@@ -2225,6 +2256,10 @@ def cmd_dispatch(a):
                     step()
                 except Exception as e:
                     log(f"warning: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
+            backlog = int(cfg.get("review_backlog") or 0)
+            waiting = sum(1 for x in repo.all() if x["status"] == "review") if backlog else 0
+            if backlog and waiting >= backlog:
+                slots = []  # the leader is behind on reviews: more output would only pile up
             for slot in slots:
                 if slot_busy(repo, slot):
                     continue
