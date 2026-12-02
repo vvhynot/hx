@@ -79,7 +79,9 @@ export default class HxUsage extends View {
           if (acc.kind !== "claude" && old(acc.agy) && !old(other.agy)) return { ...acc, agy: other.agy };
           return acc;
         });
-        data = { ...(data ?? local), accounts, now: local.now, leader_claude: pickLeader(local.leader_claude, data?.leader_claude) };
+        data = { ...(data ?? local), accounts, now: local.now,
+                 leader_claude: local.leader_agent === "agy" ? null : pickLeader(local.leader_claude, data?.leader_claude),
+                 leader_agent: local.leader_agent, leader_account: local.leader_account };
       }
       if (data) this.data = data;
       this.err = data ? "" : errs.join(" | ") || "No hx space found";
@@ -130,9 +132,15 @@ export default class HxUsage extends View {
       const at = (f) => (win === "h5" ? g[f]?.h5 : g[f]?.week) ?? null;
       const rs = (f) => {
         const r = reset(win === "h5" ? g[f]?.resets_at : g[f]?.week_resets_at);
-        return g.stale ? ["Previous value", r].filter(Boolean).join(" · ") : r;
+        return g.stale || g[f]?.carried?.includes(win) ? ["Previous value", r].filter(Boolean).join(" · ") : r;
       };
-      return [bar(`${k}-gem`, "Gemini", at("gem"), rs("gem")), bar(`${k}-tp`, "Third-party", at("tp"), rs("tp"))];
+      // with a Gemini leader, the Gemini quota of its account belongs to the leader and the third-party one to workers
+      const lead = d?.leader_account === a.name;
+      // Plus plans offer Gemini only: a Third-party bar there would just sit at 0%
+      const gem = bar(`${k}-gem`, lead ? "Gemini · leader" : "Gemini", at("gem"), rs("gem"));
+      const tp = bar(`${k}-tp`, lead ? "Third-party · workers" : "Third-party", at("tp"), rs("tp"));
+      // a window the service never reported has nothing to show: no "N/A" bar
+      return [gem, ...(a.third_party === false ? [] : [tp])].filter((_, i) => at(i === 0 ? "gem" : "tp") != null);
     };
 
     // acc1..acc4, then the leader: the Claude login it runs under (real 5h / weekly %)

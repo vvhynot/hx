@@ -1,5 +1,8 @@
 {
   "leader_model": "opus",
+  "leader_agent": "claude",
+  "leader_account": "",
+  "leader_agy_model": "gemini-pro-orchestrator-neon",
   "leader_permission_mode": "auto",
   "auto_merge": false,
   "workers": 3,

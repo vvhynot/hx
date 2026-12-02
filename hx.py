@@ -49,6 +49,9 @@ DEFAULT_CONFIG = {
     "agy_path": shutil.which("agy") or str(REAL_HOME / ".local/bin/agy"),
     "claude_path": "claude",
     "leader_model": "opus",
+    "leader_agent": "claude",       # "claude" | "agy" (Gemini leader, see leader_agy_cmd)
+    "leader_account": "",           # agy leader: which Antigravity account's quota the leader uses
+    "leader_agy_model": "gemini-4-neon-high",
     # auto = leader runs tests/builds without asking you (Claude Code auto mode)
     "leader_permission_mode": "auto",
     # push the base branch after every approved merge (only if the remote exists)
@@ -357,6 +360,21 @@ def pane_run(pane, command):
     return herdr("pane", "run", pane, command)
 
 
+def start_leader(pane, command):
+    """pane_run for the leader's start line. A new hc terminal may not be at its prompt yet, so the line can be
+    lost (the pane then sits at an empty shell): send, then check for an agent and send again if there is none."""
+    if not is_hc(pane):
+        return pane_run(pane, command)
+    for _ in range(3):
+        time.sleep(2)
+        pane_run(pane, command)
+        for _ in range(12):
+            time.sleep(1.5)
+            if hc_is_claude(pane):
+                return {}, ""
+    return None, "leader did not start"
+
+
 def pane_procs(pane):
     """Command lines of the pane's foreground processes ('' if none / unknown)."""
     if is_hc(pane):
@@ -371,7 +389,7 @@ def send_to_pane(pane, text):
     # only through a recognised agent: text typed into a bare shell (leader not started yet / exited) is lost
     if is_hc(pane):  # hc send would happily type into a shell, so check for Claude (and no open dialog) first
         t = hc_live().get(pane) or {}
-        return str(t.get("agent", "")).startswith("claude") and t.get("status") != "blocked" and hc_send(pane, text)
+        return str(t.get("agent", "")).lower().startswith(("claude", "antigravity", "agy", "gemini"))             and t.get("status") != "blocked" and hc_send(pane, text)
     res, _ = herdr("agent", "prompt", pane, text)
     return res is not None
 
@@ -384,7 +402,7 @@ def send_to_pane(pane, text):
 # ("t7") play the role herdr pane ids play in the session file. Both backends stay available (config "mux").
 
 NO_WINDOW = 0x08000000 if WIN else 0  # CREATE_NO_WINDOW: don't flash a console for hc / herdr-app calls
-HC_ADDR = re.compile(r"^(?:[\w.-]+/)?t\d+[a-z]*$")
+HC_ADDR = re.compile(r"^(?:[\w.-]+/)?t\d[0-9a-z]*$")  # t95, t1f4: ids grow into base 36
 
 
 def is_hc(pane):
@@ -506,7 +524,7 @@ def hc_procs(addr):
 
 def hc_is_claude(addr):
     t = hc_live().get(addr) or {}
-    return str(t.get("agent", "")).startswith("claude")
+    return str(t.get("agent", "")).lower().startswith(("claude", "antigravity", "agy", "gemini"))
 
 
 def hc_send(addr, text):
@@ -918,6 +936,12 @@ def agy_env(cfg, name):
         env.setdefault("SSH_TTY", "/dev/pts/0")
     env["HX_REAL_HOME"] = str(REAL_HOME)
     env["HX_ACCOUNT"] = name
+    # the account HOME has no GitHub sign-in: keep gh on the real one (a Gemini leader runs `hx approve` from here)
+    if "GH_CONFIG_DIR" not in env:
+        for g in (REAL_HOME / "AppData" / "Roaming" / "GitHub CLI", REAL_HOME / ".config" / "gh"):
+            if (g / "hosts.yml").exists():
+                env["GH_CONFIG_DIR"] = str(g)
+                break
     return env
 
 
@@ -1318,11 +1342,36 @@ def over_reserve(cfg, name):
     return any((u.get(w) or {}).get("pct", 0) >= lim[w] for w in ("h5", "week") if w in lim)
 
 
+def agy_quota_wait(name, model):
+    """Epoch until which an Antigravity account's quota for this model is used up (0 = usable or unknown).
+    Gemini models count against `gem`, Claude / GPT-OSS against `tp`, each with a 5h and a weekly cap."""
+    if acc_kind(name) != "antigravity":
+        return 0
+    try:
+        u = agy_usage(name) or {}
+    except Exception:
+        return 0
+    g = u.get("gem" if "gemini" in model.lower() else "tp") or {}
+    wait = 0
+    for pct, at in ((g.get("h5"), g.get("resets_at")), (g.get("week"), g.get("week_resets_at"))):
+        if pct is not None and pct >= 99.5:
+            try:
+                wait = max(wait, parse_ts(at)) if at else max(wait, now() + 1800)
+            except (ValueError, TypeError):
+                wait = max(wait, now() + 1800)
+    return wait if wait > now() else 0
+
+
 def acquire_account(cfg, model, exclude=()):
     """Pick the least-used signed-in account of the model's agent for this model family.
     Returns (name, wait_until)."""
     fam = model_family(model)
+    if (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini") and "gemini" in model.lower()             and cfg.get("leader_account"):
+        exclude = tuple(exclude) + (cfg["leader_account"],)  # the Gemini quota of that account is the leader's
     reserved = {a for a in (cfg.get("reserve") or {}) if a in cfg["accounts"] and over_reserve(cfg, a)}
+    # accounts whose quota for this model is already used up: skip them instead of failing a run to find out
+    spent = {a: w for a in cfg["accounts"] if a not in exclude and account_runs(a, model, cfg)
+             and (acc_dir(a) / "authed").exists() and (w := agy_quota_wait(a, model))}
     with flock(ACC_LOCK):
         st = acc_state_load()
         best, best_key, earliest = None, None, None
@@ -1336,7 +1385,7 @@ def acquire_account(cfg, model, exclude=()):
                 soon = now() + 300
                 earliest = soon if earliest is None else min(earliest, soon)
                 continue
-            cd = e["cooldown"].get(fam, 0)
+            cd = max(e["cooldown"].get(fam, 0), spent.get(a, 0))
             if cd > now():
                 earliest = cd if earliest is None else min(earliest, cd)
                 continue
@@ -2908,9 +2957,23 @@ def agy_usage(name):
                             # the daily host is what the app reads; the prod host serves stale numbers
                             "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
                            input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)
+        def summary_groups(raw, host_note=None):
+            return json.loads(raw).get("groups", [])
         try:
+            groups = summary_groups(r.stdout)
+            if not any("Gemini" in g.get("displayName", "") for g in groups):
+                # the daily host leaves the Gemini group out for some accounts (a Pro plan's, for one) although the
+                # app shows its weekly limit: the prod host has it. Its Claude / GPT numbers are stale, so only the
+                # Gemini group is taken from it.
+                r2 = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
+                                     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
+                                    input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)
+                try:
+                    groups += [g for g in summary_groups(r2.stdout) if "Gemini" in g.get("displayName", "")]
+                except (ValueError, AttributeError):
+                    pass
             closest, left = None, 2.0
-            for g in json.loads(r.stdout).get("groups", []):
+            for g in groups:
                 for b in g.get("buckets", []):
                     frac, w = b.get("remainingFraction"), b.get("window")
                     if frac is None:
@@ -2932,6 +2995,23 @@ def agy_usage(name):
     if "gem" not in data and "tp" not in data:  # e.g. 401 answers carry no models: not a result
         old = c.get("data")
         return dict(old, stale=True) if isinstance(old, dict) and "error" not in old else {"error": "unavailable"}
+    # a window the service did not report this time (it drops a group it has nothing to say about) keeps its last
+    # value while that window is still running; `carried` tells the panel it is an earlier reading
+    old = c.get("data") if isinstance(c.get("data"), dict) else {}
+    for f in ("gem", "tp"):
+        o, n = old.get(f) or {}, data.get(f)
+        if n is None or not o:
+            continue
+        for key, at in (("h5", "resets_at"), ("week", "week_resets_at")):
+            if key in n or key not in o:
+                continue
+            try:
+                alive = bool(o.get(at)) and parse_ts(o[at]) > now()
+            except (ValueError, TypeError):
+                alive = False
+            if alive:
+                n[key], n[at] = o[key], o[at]
+                n["carried"] = sorted(set(n.get("carried", []) + [key]))
     write_json(cache, {"at": now(), "data": data})
     return data
 
@@ -2943,6 +3023,10 @@ def cmd_accounts(a, cfg=None):
         global USAGE_FRESH
         USAGE_FRESH = bool(getattr(a, "fresh", False))
         rows = []
+        try:  # which Antigravity accounts can run third-party (Claude / GPT-OSS) models at all
+            _models = account_models(cfg)
+        except Exception:
+            _models = {}
         for name in cfg["accounts"]:
             e = acc_entry(st, name)
             rows.append({"name": name, "kind": acc_kind(name), "label": acc_label(name),
@@ -2952,14 +3036,20 @@ def cmd_accounts(a, cfg=None):
                          "plan": (acc_dir(name) / "plan").read_text().strip() if (acc_dir(name) / "plan").exists() else "",
                          "usage": claude_usage(name) if acc_kind(name) == "claude" else None,
                          "agy": agy_usage(name) if acc_kind(name) == "antigravity" else None,
+                         "third_party": any(not m.startswith("gemini") for m in _models.get(name, ["claude"]))
+                         if acc_kind(name) == "antigravity" else None,
                          "cooldown": {f: u for f, u in e["cooldown"].items() if u > now()}})
         repo = None
         try:
             repo = find_repo(a.repo, create=False)
         except SystemExit:
             pass
-        print(json.dumps({"now": now(), "accounts": rows, "leader": leader_usage(repo) if repo else None,
-                          "leader_claude": claude_usage(None)}))
+        agy_leader = (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini")
+        lead_acc = (cfg.get("leader_account") or next((n for n in cfg["accounts"] if acc_kind(n) == "antigravity"), ""))             if agy_leader else ""
+        print(json.dumps({"now": now(), "accounts": rows,
+                          "leader": None if agy_leader else (leader_usage(repo) if repo else None),
+                          "leader_claude": None if agy_leader else claude_usage(None),
+                          "leader_agent": "agy" if agy_leader else "claude", "leader_account": lead_acc}))
         return
     print(f"{C['B']}accounts{C['0']}")
     for name in cfg["accounts"]:
@@ -3369,7 +3459,9 @@ def auth_remove(cfg, name):
 
 def auth_renumber(cfg):
     """acc2, acc5 → acc1, acc2 (same order). Sign-ins move along with their folders."""
-    names = list(cfg["accounts"])
+    # only accN accounts are numbered; a named one (the Gemini leader's "leader") keeps its name
+    keep = [n for n in cfg["accounts"] if not re.fullmatch(r"acc\d+", n)]
+    names = [n for n in cfg["accounts"] if n not in keep]
     target = [f"acc{i}" for i in range(1, len(names) + 1)]
     if names == target:
         print("already numbered " + ", ".join(target))
@@ -3389,7 +3481,7 @@ def auth_renumber(cfg):
             if acc_dir(f".renumber-{x}").exists():
                 acc_dir(f".renumber-{x}").rename(acc_dir(t))
         write_json(ACC_STATE, {t: st[x] for x, t in zip(names, target) if x in st})
-        save_accounts(target)
+        save_accounts(keep + target)
     for x, t in zip(names, target):
         if x != t:
             print(f"  {x} → {t}  {acc_label(t)}")
@@ -3458,6 +3550,26 @@ def cmd_auth(a):
 
 # ───────────────────────────── herdr session ─────────────────────────────
 
+def leader_agy_cmd(cfg, repo, pfile, continue_last, goal):
+    """Leader on Antigravity (Gemini) instead of Claude Code: (argv, env) for an interactive agy that runs under
+    config `leader_account`'s sign-in. Gemini quota is reserved for the leader (tiers hold only third-party models)."""
+    acc = cfg.get("leader_account") or next((n for n in cfg["accounts"] if acc_kind(n) == "antigravity"), None)
+    if not acc:
+        die("leader_agent is agy but no Antigravity account is configured (config: leader_account)")
+    argv = [agent_bin(cfg, "antigravity"), "--model", cfg.get("leader_agy_model") or "gemini-4-neon-high",
+            "--dangerously-skip-permissions", "--add-dir", str(repo.root)]
+    # no --continue: it would resume the account's most recent conversation, which is a worker's task. The
+    # leader's state lives in the repo (`hx status`, `hx ls`), so a restart just starts fresh and re-reads it.
+    first = (f"You are the hx team leader. Read the file {pfile} now and follow it as your standing instructions "
+             f"for this whole session (it is your system prompt).")
+    if continue_last:
+        first += " You are being restarted mid-project: run `hx status` and `hx ls` first to see where things stand."
+    if goal and not continue_last:
+        first += f"\n\nGoal from the user:\n{goal}"
+    argv += ["-i", first]
+    return argv, account_env(cfg, acc)
+
+
 def cmd_leader(a):
     cfg = load_config()
     repo = find_repo(a.repo)
@@ -3467,6 +3579,16 @@ def cmd_leader(a):
     # via a file: long multi-line arguments don't survive Windows .cmd shims
     pfile = repo.dir / "leader_prompt.md"
     pfile.write_text(prompt, encoding="utf-8")
+    if (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini"):
+        if a.goal_file:
+            a.goal = Path(a.goal_file).read_text(encoding="utf-8").strip()
+        cmd, env = leader_agy_cmd(cfg, repo, pfile, a.continue_last, a.goal)
+        os.chdir(repo.root)
+        os.environ.update(env)
+        if a.goal and a.continue_last:
+            deliver_leader(repo, a.goal)
+        replace_process(cmd)
+        return
     cmd = [cfg["claude_path"], "--model", cfg["leader_model"], "--name", "hx-leader",
            "--append-system-prompt-file", str(pfile),
            "--allowedTools", "Bash(hx:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*)"]
@@ -3598,10 +3720,10 @@ def reattach(a, cfg, repo, found, kind="herdr"):
             else:
                 if a.goal:
                     (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
-                    pane_run(pane, pane_cmd(repo, "leader --goal-file .hx/goal.txt", hc=is_hc(pane)))
+                    start_leader(pane, pane_cmd(repo, "leader --goal-file .hx/goal.txt", hc=is_hc(pane)))
                     actions.append("leader: restarted with goal")
                 else:
-                    pane_run(pane, pane_cmd(repo, "leader --continue-last", hc=is_hc(pane)))
+                    start_leader(pane, pane_cmd(repo, "leader --continue-last", hc=is_hc(pane)))
                     actions.append("leader: restarted (resumes its own conversation)")
         elif re.fullmatch(r"w\d+", title):
             # worker panes from before tasks moved into sub-workspaces: they would compete with the dispatcher
@@ -3658,7 +3780,7 @@ def cmd_up(a):
             # long/non-ASCII goals go through a file instead of the command line
             (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
             goal = " --goal-file .hx/goal.txt"
-        pane_run(leader, pane_cmd(repo, f"leader{goal}", hc=is_hc(leader)))
+        start_leader(leader, pane_cmd(repo, f"leader{goal}", hc=is_hc(leader)))
     # task workspaces of an earlier session point at workspaces that are gone
     if task_ws_path(repo).exists():
         task_ws_path(repo).unlink()
