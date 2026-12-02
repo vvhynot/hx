@@ -2937,10 +2937,19 @@ def agy_usage(name):
                          # the quota service hides the Gemini group from clients that look old (< 2.6.0), so
                          # present the current Antigravity version, like the app does
                          f"User-Agent: antigravity/2.24.0 {'darwin/arm64' if MAC else 'windows/amd64'}", ""])
-        r = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
-                            "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"],
-                           input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)  # token via stdin
-        models = json.loads(r.stdout)["models"]
+        # the daily host has the live 5h numbers; the prod host answers with every model at 100% and a made-up
+        # reset (it is what the Gemini 4 models and the leader's quota looked frozen on), so it is only a fallback
+        models = {}
+        for host in ("daily-cloudcode-pa", "cloudcode-pa"):
+            r = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
+                                f"https://{host}.googleapis.com/v1internal:fetchAvailableModels"],
+                               input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)  # token via stdin
+            try:
+                models = json.loads(r.stdout)["models"]
+            except (ValueError, KeyError, TypeError):
+                models = {}
+            if any("remainingFraction" in (m.get("quotaInfo") or {}) for m in models.values()):
+                break
         fam = {}
         for m in models.values():
             q = m.get("quotaInfo") or {}
@@ -2969,7 +2978,11 @@ def agy_usage(name):
                                      "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
                                     input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)
                 try:
-                    groups += [g for g in summary_groups(r2.stdout) if "Gemini" in g.get("displayName", "")]
+                    # weekly only: its 5h numbers lag, the live 5h value comes from fetchAvailableModels above
+                    for g in summary_groups(r2.stdout):
+                        if "Gemini" in g.get("displayName", ""):
+                            g["buckets"] = [b for b in g.get("buckets", []) if b.get("window") == "weekly"]
+                            groups.append(g)
                 except (ValueError, AttributeError):
                     pass
             closest, left = None, 2.0
