@@ -1379,6 +1379,31 @@ def agy_quota_wait(name, model):
     return wait if wait > now() else 0
 
 
+def claude_quota_wait(name):
+    """Epoch until which a Claude account is out of quota (0 = usable or unknown): its 5h or weekly window is
+    used up (>= 99.5%). The caps are the account's, shared by every Claude model, so this holds for all of them."""
+    if acc_kind(name) != "claude":
+        return 0
+    try:
+        u = claude_usage(name) or {}
+    except Exception:
+        return 0
+    wait = 0
+    for w in ("h5", "week"):
+        x = u.get(w) or {}
+        if (x.get("pct") or 0) >= 99.5:
+            try:
+                wait = max(wait, parse_ts(x["resets_at"]) if x.get("resets_at") else now() + 1800)
+            except (ValueError, TypeError):
+                wait = max(wait, now() + 1800)
+    return wait if wait > now() else 0
+
+
+def quota_wait(name, model):
+    """Until when the account's quota for this model is used up (0 = usable or unknown)."""
+    return claude_quota_wait(name) if acc_kind(name) == "claude" else agy_quota_wait(name, model)
+
+
 def acquire_account(cfg, model, exclude=(), repo=None):
     """Pick the least-used signed-in account of the model's agent for this model family.
     Returns (name, wait_until, busy): busy = some account has quota for the model but no free slot right now,
@@ -1390,7 +1415,7 @@ def acquire_account(cfg, model, exclude=(), repo=None):
     reserved = {a for a in (cfg.get("reserve") or {}) if a in cfg["accounts"] and over_reserve(cfg, a)}
     # accounts whose quota for this model is already used up: skip them instead of failing a run to find out
     spent = {a: w for a in cfg["accounts"] if a not in exclude and account_runs(a, model, cfg)
-             and (acc_dir(a) / "authed").exists() and (w := agy_quota_wait(a, model))}
+             and (acc_dir(a) / "authed").exists() and (w := quota_wait(a, model))}
     with flock(ACC_LOCK):
         st = acc_state_load()
         best, best_key, earliest, busy = None, None, None, False
@@ -1441,7 +1466,14 @@ def release_account(name, model, seconds, quota_hit, cfg):
         e["seconds"] += seconds
         e["by_family"][fam] = e["by_family"].get(fam, 0) + 1
         if quota_hit:
-            e["cooldown"][fam] = now() + cfg["quota_cooldown_min"] * 60
+            until = now() + cfg["quota_cooldown_min"] * 60
+            if parse_model(model)[0] == "claude":
+                # a Claude account's caps are shared by all its models: one hit stops them all (opus, sonnet, ...)
+                for f in set(e["cooldown"]) | {model_family(m) for m in ("claude:opus", "claude:sonnet", "claude:haiku", "claude:fable")}:
+                    if f.startswith("claude:"):
+                        e["cooldown"][f] = until
+            else:
+                e["cooldown"][fam] = until
         write_json(ACC_STATE, st)
 
 
