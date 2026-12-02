@@ -157,7 +157,8 @@ export default class HxUsage extends View {
     const block = (win, title) => v_flex().id(`blk-${win}`).flex_none().py(12).gap(12)
       .child(div().text_size(11.5).font_semibold().text_color(t.dim).child(title))
       .children(rowsOf().map((a) => {
-        const plan = cap(a.plan || a.usage?.plan || "");
+        // Claude rows: show the subscription ("Pro", "Max"), not hx's internal plan name ("claude-pro")
+        const plan = cap(a.kind === "claude" ? (a.usage?.plan || a.plan || "") : (a.plan || a.usage?.plan || ""));
         return v_flex().id(`row-${win}-${a.name}`).gap(6)
           .child(h_flex().items_center().gap(8)
             .child(a.kind === "claude" ? svg("icons/claude.svg").size(14).flex_none().text_color("#D97757")
