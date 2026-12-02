@@ -81,7 +81,11 @@ export default class HxUsage extends View {
         });
         data = { ...(data ?? local), accounts, now: local.now,
                  leader_claude: local.leader_agent === "agy" ? null : pickLeader(local.leader_claude, data?.leader_claude),
-                 leader_agent: local.leader_agent, leader_account: local.leader_account };
+                 leader_agent: local.leader_agent, leader_account: local.leader_account,
+                 // the leader mode is per repo: the hx space's answer knows it, a plain `hx accounts` may not
+                 leader_mode: data?.leader_mode ?? local.leader_mode,
+                 leader_effective: data?.leader_effective ?? local.leader_effective,
+                 leader_label: data?.leader_label ?? local.leader_label };
       }
       if (data) this.data = data;
       this.err = data ? "" : errs.join(" | ") || "No hx space found";
@@ -121,7 +125,9 @@ export default class HxUsage extends View {
         const u = a.usage?.[win];
         const note = a.usage?.error === "token expired" ? "Token expired (renews when it runs)"
           : u ? (a.usage.stale ? ["Previous value", reset(u.resets_at)].filter(Boolean).join(" · ") : reset(u.resets_at)) : "Lookup failed";
-        return [bar(k, "Claude", u?.pct ?? null, note)];
+        // fallback leader (Gemini leader out of quota): it runs on this Claude account
+        const fbLead = d?.leader_mode === "fallback" && d?.leader_effective?.account === a.name;
+        return [bar(k, fbLead ? `Leader (fallback): ${d.leader_label}` : "Claude", u?.pct ?? null, note)];
       }
       const g = a.agy ?? {};
       if (g.error) {
@@ -135,7 +141,7 @@ export default class HxUsage extends View {
         return g.stale || g[f]?.carried?.includes(win) ? ["Previous value", r].filter(Boolean).join(" · ") : r;
       };
       // with a Gemini leader, the Gemini quota of its account belongs to the leader and the third-party one to workers
-      const lead = d?.leader_account === a.name;
+      const lead = d?.leader_account === a.name && d?.leader_mode !== "fallback";
       // Plus plans offer Gemini only: a Third-party bar there would just sit at 0%
       const gem = bar(`${k}-gem`, lead ? "Gemini · leader" : "Gemini", at("gem"), rs("gem"));
       const tp = bar(`${k}-tp`, lead ? "Third-party · workers" : "Third-party", at("tp"), rs("tp"));

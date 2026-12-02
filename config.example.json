@@ -4,6 +4,13 @@
   "leader_account": "",
   "leader_agy_model": "gemini-pro-orchestrator-neon",
   "leader_permission_mode": "auto",
+  "leader_fallback": {
+    "enabled": true,
+    "agent": "claude",
+    "account": "acc1",
+    "model": "claude-opus-5-5",
+    "resume_below_pct": 90
+  },
   "auto_merge": false,
   "workers": 3,
   "accounts": [],

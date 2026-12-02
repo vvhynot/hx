@@ -52,6 +52,11 @@ DEFAULT_CONFIG = {
     "leader_agent": "claude",       # "claude" | "agy" (Gemini leader, see leader_agy_cmd)
     "leader_account": "",           # agy leader: which Antigravity account's quota the leader uses
     "leader_agy_model": "gemini-4-neon-high",
+    # Gemini leader only: when leader_account's Gemini quota (5h or weekly) is used up, the dispatcher swaps the
+    # leader for a Claude Code leader on `account` (`model`) and back once the quota has reset or both windows are
+    # below resume_below_pct. State: <repo>/.hx/leader_mode.json; `hx leader-mode`, `hx leader --mode ...`.
+    "leader_fallback": {"enabled": True, "agent": "claude", "account": "acc1", "model": "claude-opus-5-5",
+                        "resume_below_pct": 90},
     # auto = leader runs tests/builds without asking you (Claude Code auto mode)
     "leader_permission_mode": "auto",
     # push the base branch after every approved merge (only if the remote exists)
@@ -1374,12 +1379,13 @@ def agy_quota_wait(name, model):
     return wait if wait > now() else 0
 
 
-def acquire_account(cfg, model, exclude=()):
+def acquire_account(cfg, model, exclude=(), repo=None):
     """Pick the least-used signed-in account of the model's agent for this model family.
     Returns (name, wait_until, busy): busy = some account has quota for the model but no free slot right now,
     so the caller should wait for it instead of falling back to another model."""
     fam = model_family(model)
-    if (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini") and "gemini" in model.lower()             and cfg.get("leader_account"):
+    if is_agy_agent(cfg.get("leader_agent")) and "gemini" in model.lower() and cfg.get("leader_account") \
+            and (repo is None or leader_mode(repo, cfg)["mode"] == "primary"):
         exclude = tuple(exclude) + (cfg["leader_account"],)  # the Gemini quota of that account is the leader's
     reserved = {a for a in (cfg.get("reserve") or {}) if a in cfg["accounts"] and over_reserve(cfg, a)}
     # accounts whose quota for this model is already used up: skip them instead of failing a run to find out
@@ -1613,9 +1619,9 @@ def notify_leader(repo, cfg, msg):
         deliver_leader(repo, f"[hx] {msg}")
 
 
-def deliver_leader(repo, msg=None):
+def deliver_leader(repo, msg=None, first=False):
     """Send queued [hx] messages to the leader. While the leader waits at an approval dialog they stay
-    queued; idle workers retry every poll."""
+    queued; idle workers retry every poll. first: put msg ahead of what is already queued."""
     qpath = repo.dir / "leader_queue.json"
     if msg is None and not qpath.exists():
         return
@@ -1623,7 +1629,7 @@ def deliver_leader(repo, msg=None):
     with flock(repo.dir / "leader_queue.lock"):
         q = read_json(qpath, [])
         if msg:
-            q.append(msg)
+            q.insert(0, msg) if first else q.append(msg)
         while q and pane and send_to_pane(pane, q[0]):
             q.pop(0)
         if q and pane:
@@ -1980,7 +1986,7 @@ def process_task(repo, cfg, worker, t):
     used_models = [model]
     capacity_tries = 0
     while True:
-        account, wait_until, busy = acquire_account(cfg, model, exclude=tried)
+        account, wait_until, busy = acquire_account(cfg, model, exclude=tried, repo=repo)
         if not account and not busy and (wait_until or tried) and not t.get("model"):
             # out of quota for this model on every account → fall back (explicit -m models never switch)
             nxt = next_fallback(cfg, t, used_models)
@@ -2419,8 +2425,8 @@ def cmd_dispatch(a):
             cfg = load_config()
             sess = read_json(repo.session, {})
             slots = [f"w{i}" for i in range(1, int(sess.get("slots") or cfg["workers"]) + 1)]
-            for step in (lambda: sync_prs(repo, cfg), lambda: deliver_leader(repo),
-                         lambda: reconcile(repo, slots, log)):
+            for step in (lambda: sync_prs(repo, cfg), lambda: leader_watch(repo, cfg, log),
+                         lambda: deliver_leader(repo), lambda: reconcile(repo, slots, log)):
                 try:
                     step()
                 except Exception as e:
@@ -2911,6 +2917,9 @@ def cmd_status(a):
     except Exception:
         pass
     print(f"{C['B']}repo{C['0']} {repo.root}  base={repo.current_branch()}  mode={C['B']}{repo.mode}{C['0']}")
+    eff = leader_effective(cfg, repo)
+    print(f"{C['B']}leader{C['0']} {eff['agent']} · {eff['model']}" + (f" · {eff['account']}" if eff["account"] else "")
+          + (f"  {C['y']}FALLBACK{C['0']} ({leader_mode(repo, cfg)['reason']})" if eff["mode"] == "fallback" else ""))
     sess = read_json(repo.session, {})
     pid = dispatch_pid(repo)
     n = int(sess.get("slots") or cfg["workers"])
@@ -3201,12 +3210,17 @@ def cmd_accounts(a, cfg=None):
             repo = find_repo(a.repo, create=False)
         except SystemExit:
             pass
-        agy_leader = (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini")
-        lead_acc = (cfg.get("leader_account") or next((n for n in cfg["accounts"] if acc_kind(n) == "antigravity"), ""))             if agy_leader else ""
+        agy_leader = is_agy_agent(cfg.get("leader_agent"))
+        lead_acc = primary_leader_account(cfg) if agy_leader else ""
+        # leader_mode / leader_effective: who leads right now (fallback = Claude on leader_fallback.account)
+        eff = leader_effective(cfg, repo)
         print(json.dumps({"now": now(), "accounts": rows,
                           "leader": None if agy_leader else (leader_usage(repo) if repo else None),
                           "leader_claude": None if agy_leader else claude_usage(None),
-                          "leader_agent": "agy" if agy_leader else "claude", "leader_account": lead_acc}))
+                          "leader_agent": "agy" if agy_leader else "claude", "leader_account": lead_acc,
+                          "leader_mode": eff["mode"], "leader_effective": eff,
+                          "leader_label": f"{pretty_model(eff['model'])} · {eff['account']}" if eff["account"]
+                          else pretty_model(eff["model"])}))
         return
     print(f"{C['B']}accounts{C['0']}")
     for name in cfg["accounts"]:
@@ -3705,12 +3719,374 @@ def cmd_auth(a):
         auth_remove(cfg, name)
 
 
+# ───────────────────────────── leader fallback ─────────────────────────────
+# A Gemini leader (leader_agent agy) stalls when its account's Gemini quota runs out. The dispatcher then swaps it
+# for a Claude Code leader on config leader_fallback.account and back once the quota returns. The swap restarts the
+# agent inside the existing leader pane; the leader's state lives in hx (tasks, epics), so nothing else moves.
+# State: <repo>/.hx/leader_mode.json {"mode": "primary"|"fallback", "since", "until", "reason", "forced"}.
+
+LEADER_SWITCH_MIN_SEC = 600  # hysteresis: automatic switches at most this often
+LEADER_CHECK_SEC = 120       # quota lookups for the leader account at most this often (in a background thread)
+LEADER_PANE_CHECK_SEC = 30   # how often the dispatcher checks that the leader pane runs the agent of the mode
+LEADER_RETRY_SEC = 300       # after a failed restart in the leader pane
+
+
+def is_agy_agent(agent):
+    return (agent or "claude") in ("agy", "antigravity", "gemini")
+
+
+def fallback_cfg(cfg):
+    return {**DEFAULT_CONFIG["leader_fallback"], **(cfg.get("leader_fallback") or {})}
+
+
+def primary_leader_account(cfg):
+    """The Antigravity account a Gemini leader runs under: config leader_account, else the first agy account."""
+    return cfg.get("leader_account") or next((n for n in cfg["accounts"] if acc_kind(n) == "antigravity"), "")
+
+
+def pretty_model(model):
+    """claude-opus-5-5 → Opus 5.5 (for the usage panel); anything else unchanged."""
+    m = re.fullmatch(r"(?:claude[-:])?(opus|sonnet|haiku|fable)-?(\d+)?-?(\d+)?", str(model or ""))
+    if not m:
+        return str(model or "")
+    return " ".join(x for x in (m.group(1).capitalize(), ".".join(g for g in m.groups()[1:] if g)) if x)
+
+
+def leader_mode_path(repo):
+    return repo.dir / "leader_mode.json"
+
+
+def leader_mode(repo, cfg=None):
+    """Read-only: the leader mode of the repo. A missing or broken file reads as primary; so does a fallback when the
+    leader is not a Gemini leader (nothing to fall back from) or, unless forced, when leader_fallback is disabled."""
+    cfg = cfg or load_config()
+    try:
+        raw = read_json(leader_mode_path(repo), {})
+    except (OSError, ValueError):
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    st = {"mode": raw.get("mode") if raw.get("mode") in ("primary", "fallback") else "primary",
+          "since": raw.get("since") if isinstance(raw.get("since"), (int, float)) else 0,
+          "until": raw.get("until") if isinstance(raw.get("until"), (int, float)) else None,
+          "reason": str(raw.get("reason") or ""), "forced": bool(raw.get("forced"))}
+    if raw.get("fallback_session"):
+        st["fallback_session"] = str(raw["fallback_session"])
+    if st["mode"] == "fallback":
+        if not is_agy_agent(cfg.get("leader_agent")):
+            st.update(mode="primary", reason="leader_agent is not agy: no fallback")
+        elif not fallback_cfg(cfg).get("enabled") and not st["forced"]:
+            st.update(mode="primary", reason="leader_fallback disabled")
+    # a fallback whose quota reset has passed waits for the dispatcher to switch back (it needs a running dispatcher)
+    st["stale"] = st["mode"] == "fallback" and not st["forced"] and bool(st["until"]) and st["until"] < now()
+    return st
+
+
+def write_leader_mode(repo, mode, reason, until=None, forced=False, **extra):
+    st = {"mode": mode, "since": now(), "until": until, "reason": reason, "forced": bool(forced), **extra}
+    write_json(leader_mode_path(repo), st)
+    return st
+
+
+def leader_effective(cfg, repo=None):
+    """Who leads now: {"mode", "agent" (agy|claude), "account" ('' = the default ~/.claude login), "model"}."""
+    st = leader_mode(repo, cfg) if repo else {"mode": "primary"}
+    if st["mode"] == "fallback":
+        fb = fallback_cfg(cfg)
+        return {"mode": "fallback", "agent": fb.get("agent") or "claude", "account": fb.get("account") or "",
+                "model": fb.get("model") or "opus"}
+    if is_agy_agent(cfg.get("leader_agent")):
+        return {"mode": "primary", "agent": "agy", "account": primary_leader_account(cfg),
+                "model": cfg.get("leader_agy_model") or "gemini-4-neon-high"}
+    return {"mode": "primary", "agent": "claude", "account": "", "model": cfg.get("leader_model") or "opus"}
+
+
+def leader_quota(cfg):
+    """Gemini quota of the Gemini leader's account: {"account", "wait" (epoch until it is usable again, 0 = usable),
+    "h5", "week" (% used)} or None when unknown. Uses agy_usage's cache (and agy_cli_weekly's 10 min one)."""
+    acc = primary_leader_account(cfg)
+    if not acc or acc_kind(acc) != "antigravity":
+        return None
+    u = agy_usage(acc)
+    if not isinstance(u, dict) or u.get("error"):
+        return None
+    g = u.get("gem") or {}
+    if g.get("h5") is None and g.get("week") is None:
+        return None
+    return {"account": acc, "wait": agy_quota_wait(acc, cfg.get("leader_agy_model") or "gemini-4-neon-high"),
+            "h5": g.get("h5"), "week": g.get("week")}
+
+
+def leader_mode_decide(st, q, cfg, t=None):
+    """Automatic switch for the state `st` (leader_mode) given the quota `q` (leader_quota, None = unknown):
+    (mode, until, reason) or None to stay. Forced states never change; no switch within LEADER_SWITCH_MIN_SEC."""
+    t = t or now()
+    fb = fallback_cfg(cfg)
+    if st.get("forced") or t - (st.get("since") or 0) < LEADER_SWITCH_MIN_SEC:
+        return None
+    if st["mode"] == "primary":
+        if not fb.get("enabled") or not is_agy_agent(cfg.get("leader_agent")) or not q or not q.get("wait"):
+            return None
+        return ("fallback", q["wait"], f"Gemini quota of {q.get('account')} used up (5h {q.get('h5')}% · week "
+                                       f"{q.get('week')}%) until {ts(q['wait'])}")
+    if q and q.get("wait"):
+        return None  # still used up
+    resume = float(fb.get("resume_below_pct") or 90)
+    known = [q.get(k) for k in ("h5", "week") if q and q.get(k) is not None]
+    if known and all(p < resume for p in known):
+        return "primary", None, f"Gemini quota back (5h {q.get('h5')}% · week {q.get('week')}% < {resume:g}%)"
+    if st.get("until") and t >= st["until"]:
+        return "primary", None, f"Gemini quota window reset at {ts(st['until'])}"
+    return None
+
+
+def leader_agent_in_pane(pane):
+    """Which leader agent the pane runs: "agy" | "claude" | None. Judged by the executable of each foreground
+    process (not the whole command line: the fallback leader's first message talks about Gemini)."""
+    if is_hc(pane):
+        a = str((hc_live().get(pane) or {}).get("agent", "")).lower()
+        if a.startswith("claude"):
+            return "claude"
+        if a.startswith(("antigravity", "agy", "gemini")):
+            return "agy"
+        procs = hc_procs(pane)
+    else:
+        procs = pane_procs(pane)
+    found = None
+    for line in (procs or "").splitlines():
+        toks = line.strip().strip('"').split()
+        if not toks:
+            continue
+        names = [re.split(r"[\\/]", x.strip('"'))[-1].lower() for x in toks[:2]]
+        exe = re.sub(r"\.(exe|cmd|bat|ps1|js)$", "", names[0])
+        if exe in ("agy", "antigravity", "gemini"):
+            return "agy"
+        if exe == "claude" or (exe in ("node", "bun") and len(toks) > 1 and re.search(r"claude", toks[1], re.I)):
+            found = "claude"
+    return found
+
+
+def pane_keys(pane, *keys):
+    if is_hc(pane):
+        return hc("keys", pane, *keys)[0] is not None
+    return herdr("pane", "send-keys", pane, *keys)[0] is not None
+
+
+def stop_leader(pane, wait=12):
+    """End the agent in the leader pane; the pane / terminal itself stays (its shell remains). ctrl+c twice, the
+    way run_agent_interactive ends agy, then ctrl+d; True once no leader agent runs there."""
+    for keys in (("ctrl+c",), ("ctrl+c",), ("ctrl+d",), ("ctrl+c",)):
+        pane_keys(pane, *keys)
+        end = now() + wait / 2
+        while now() < end:
+            time.sleep(1)
+            if not leader_agent_in_pane(pane):
+                return True
+    return not leader_agent_in_pane(pane)
+
+
+def restart_leader(repo, pane, log=print):
+    """Replace whatever leader runs in the pane with the one the current mode asks for (`hx leader --continue-last`
+    decides: the Gemini leader restarted mid-project, or the fallback leader). An in-flight turn is lost."""
+    if not stop_leader(pane):
+        log(f"leader: could not stop the agent in pane {pane}")
+        return False
+    time.sleep(1)  # back at the shell prompt
+    res, err = start_leader(pane, pane_cmd(repo, "leader --continue-last", hc=is_hc(pane)))
+    if res is None:
+        log(f"leader: restart in pane {pane} failed ({err})")
+        return False
+    return True
+
+
+def notify_user(repo, msg, log=print):
+    """Tell the user (dispatcher log + herdr notification) without messaging the leader, which is being replaced."""
+    log(msg)
+    if read_json(repo.session, {}).get("mux") == "herdr":
+        herdr("notification", "show", "hx", "--body", msg)
+
+
+_LEADER_WATCH = {"at": 0, "res": None, "thread": None, "pane_at": 0, "retry_at": 0}
+
+
+def leader_watch(repo, cfg, log=print, sync=False):
+    """Dispatcher step: the Gemini leader while its quota lasts, the fallback leader while it is used up, and the
+    leader pane running the agent of that mode. The quota lookup runs in a thread so the loop never waits on it."""
+    W = _LEADER_WATCH
+    if not is_agy_agent(cfg.get("leader_agent")):
+        return  # a Claude leader has no fallback (leader_mode reads as primary)
+    t = now()
+    th = W["thread"]
+    if fallback_cfg(cfg).get("enabled") and (th is None or not th.is_alive()) and t - W["at"] >= LEADER_CHECK_SEC:
+        W["at"] = t
+
+        def look():
+            try:
+                q = leader_quota(cfg)
+            except Exception:
+                q = None
+            W["res"] = (q,)
+        if sync:
+            look()
+        else:
+            W["thread"] = threading.Thread(target=look, daemon=True)
+            W["thread"].start()
+    res, W["res"] = W["res"], None
+    switched = None
+    if res is not None:
+        q = res[0]
+        # re-read under the lock: a `hx leader --mode` or a second dispatcher may have changed it meanwhile
+        with flock(repo.dir / "leader_mode.lock"):
+            st = leader_mode(repo, cfg)
+            d = leader_mode_decide(st, q, cfg)
+            if d:
+                switched = write_leader_mode(repo, d[0], d[2], until=d[1])
+            elif st["mode"] == "fallback" and not st["forced"] and q and q.get("wait") and q["wait"] != st["until"]:
+                raw = read_json(leader_mode_path(repo), {}) or {}
+                raw["until"] = q["wait"]  # used up for longer than first thought (weekly cap after the 5h one)
+                write_json(leader_mode_path(repo), raw)
+    if switched:
+        fb = fallback_cfg(cfg)
+        if switched["mode"] == "fallback":
+            notify_user(repo, f"leader → fallback: Claude {fb['model']} on {fb['account']} — {switched['reason']}. "
+                              f"{fb['account']} also runs workers; they share its Claude quota.", log)
+        else:
+            notify_user(repo, f"leader → primary: Gemini {cfg.get('leader_agy_model')} on "
+                              f"{primary_leader_account(cfg)} — {switched['reason']}", log)
+    if switched or (t - W["pane_at"] >= LEADER_PANE_CHECK_SEC and t >= W["retry_at"]):
+        W["pane_at"] = t
+        sync_leader_pane(repo, cfg, log)
+
+
+def sync_leader_pane(repo, cfg, log=print):
+    """Restart the leader in its pane when it runs the other mode's agent. A pane without a leader (--no-leader,
+    exited) is left alone: `hx up` starts the right one."""
+    sess = read_json(repo.session, {})
+    pane = sess.get("leader_pane")
+    if not pane or sess.get("mux") not in ("herdr", "hc"):
+        return None
+    have = leader_agent_in_pane(pane)
+    eff = leader_effective(cfg, repo)
+    if not have or have == eff["agent"]:
+        return None
+    log(f"leader: pane {pane} runs {have}, mode {eff['mode']} wants {eff['agent']} {eff['model']}"
+        + (f" on {eff['account']}" if eff["account"] else "") + " — restarting it")
+    ok = restart_leader(repo, pane, log)
+    if not ok:
+        _LEADER_WATCH["retry_at"] = now() + LEADER_RETRY_SEC
+    return ok
+
+
+def set_leader_mode(repo, cfg, mode):
+    """`hx leader --mode`: primary / fallback stick (forced) until `--mode auto`."""
+    with flock(repo.dir / "leader_mode.lock"):
+        cur = leader_mode(repo, cfg)
+        if mode == "auto":
+            raw = read_json(leader_mode_path(repo), {}) or {}
+            raw = raw if isinstance(raw, dict) else {}
+            raw.update(mode=cur["mode"], forced=False, reason=f"auto (was {cur['reason'] or cur['mode']})")
+            raw.setdefault("since", 0)
+            write_json(leader_mode_path(repo), raw)
+            return
+        if mode == "fallback" and not is_agy_agent(cfg.get("leader_agent")):
+            die("leader fallback only applies to a Gemini leader (config leader_agent: agy)")
+        extra = {"fallback_session": cur["fallback_session"]} \
+            if mode == "fallback" and cur["mode"] == "fallback" and cur.get("fallback_session") else {}
+        write_leader_mode(repo, mode, f"forced by the user (hx leader --mode {mode})", forced=True, **extra)
+
+
+def print_leader_mode(repo, cfg, as_json=False):
+    st = leader_mode(repo, cfg)
+    eff = leader_effective(cfg, repo)
+    if as_json:
+        print(json.dumps({**st, "effective": eff}))
+        return
+    col = C["y"] if st["mode"] == "fallback" else C["g"]
+    print(f"{C['B']}leader mode{C['0']} {col}{st['mode']}{C['0']}" + (" (forced — `hx leader --mode auto` to undo)"
+                                                                     if st["forced"] else " (auto)"))
+    print(f"  leader: {eff['agent']} · {eff['model']}" + (f" · {eff['account']}" if eff["account"] else ""))
+    if st["since"]:
+        print(f"  since {ts(st['since'])}" + (f" · Gemini quota back at {ts(st['until'])}" if st["until"] else ""))
+    if st["reason"]:
+        print(f"  reason: {st['reason']}")
+    if st["stale"]:
+        print(f"  {C['y']}the quota window has reset; the dispatcher switches back within a few minutes{C['0']}")
+    if st["mode"] == "fallback" and eff["account"] in cfg["accounts"]:
+        print(f"  {C['d']}{eff['account']} also runs workers: they share its Claude quota{C['0']}")
+    if not dispatch_pid(repo):
+        print(f"  {C['y']}no dispatcher running: automatic switching needs `hx up`{C['0']}")
+
+
+def cmd_leader_mode(a):
+    cfg = load_config()
+    print_leader_mode(find_repo(a.repo), cfg, getattr(a, "json", False))
+
+
+FALLBACK_FIRST = (
+    "[hx] You are a TEMPORARY replacement hx team leader ({model} on account {account}): the regular Gemini leader "
+    "is out of quota ({reason}). Read the file {pfile} now and follow it as your standing instructions for this "
+    "whole session (it is also your system prompt). Then run `hx status` and `hx ls` to recover where the project "
+    "stands, and continue the project from there. hx replaces you with the Gemini leader automatically once its "
+    "quota is back, possibly mid-task, so keep every decision and plan in hx (tasks, epics, specs), not only in "
+    "this conversation.")
+
+
+def claude_leader_argv(cfg, pfile, model, name):
+    cmd = [cfg["claude_path"], "--model", model, "--name", name, "--append-system-prompt-file", str(pfile),
+           "--allowedTools", "Bash(hx:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*)"]
+    if cfg.get("leader_permission_mode"):
+        cmd += ["--permission-mode", cfg["leader_permission_mode"]]
+    return cmd
+
+
+def run_fallback_leader(a, cfg, repo, pfile, st):
+    """The fallback leader: Claude Code under leader_fallback.account's sign-in. Its own session only — never the
+    Gemini leader's, never a worker's; resumed (--continue-last) only within the same fallback period."""
+    fb = fallback_cfg(cfg)
+    acc = fb.get("account") or ""
+    if (fb.get("agent") or "claude") != "claude":
+        die(f"leader_fallback.agent {fb.get('agent')!r} is not supported (only claude)")
+    if acc not in cfg["accounts"] or acc_kind(acc) != "claude":
+        die(f"leader_fallback.account {acc!r} is not a Claude account of this hx (`hx auth status`)")
+    env = account_env(cfg, acc)
+    claude_seed_config(acc, repo.root)
+    print(f"{C['y']}hx leader (fallback): Claude {fb['model']} on {acc} — {st['reason']}. "
+          f"{acc} also runs workers; they share its quota.{C['0']}", flush=True)
+    cmd = claude_leader_argv(cfg, pfile, fb["model"], "hx-leader-fallback")
+    sid = st.get("fallback_session") or ""
+    transcript = Path(env["CLAUDE_CONFIG_DIR"]) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(repo.root)) \
+        / f"{sid}.jsonl"
+    first = None
+    if a.continue_last and sid and transcript.exists():
+        cmd += ["--resume", sid]
+    else:
+        sid = str(uuid.uuid4())
+        with flock(repo.dir / "leader_mode.lock"):
+            raw = read_json(leader_mode_path(repo), {}) or {}
+            if isinstance(raw, dict) and raw.get("mode") == "fallback":
+                raw["fallback_session"] = sid
+                write_json(leader_mode_path(repo), raw)
+        cmd += ["--session-id", sid]
+        first = FALLBACK_FIRST.format(model=fb["model"], account=acc, reason=st["reason"] or "fallback", pfile=pfile)
+    cmd += a.claude_args or []
+    if a.goal_file:
+        a.goal = Path(a.goal_file).read_text(encoding="utf-8").strip()
+    msgs = [m for m in (first, a.goal) if m]
+    if msgs:
+        if WIN:  # sent as chat messages once Claude is up (see deliver_leader), the briefing ahead of older ones
+            for m in reversed(msgs):
+                deliver_leader(repo, m, first=True)
+        else:
+            cmd.append("\n\n".join(msgs))
+    os.chdir(repo.root)
+    replace_process(cmd, env)
+
+
 # ───────────────────────────── herdr session ─────────────────────────────
 
 def leader_agy_cmd(cfg, repo, pfile, continue_last, goal):
     """Leader on Antigravity (Gemini) instead of Claude Code: (argv, env) for an interactive agy that runs under
     config `leader_account`'s sign-in. Gemini quota is reserved for the leader (tiers hold only third-party models)."""
-    acc = cfg.get("leader_account") or next((n for n in cfg["accounts"] if acc_kind(n) == "antigravity"), None)
+    acc = primary_leader_account(cfg)
     if not acc:
         die("leader_agent is agy but no Antigravity account is configured (config: leader_account)")
     argv = [agent_bin(cfg, "antigravity"), "--model", cfg.get("leader_agy_model") or "gemini-4-neon-high",
@@ -3730,13 +4106,23 @@ def leader_agy_cmd(cfg, repo, pfile, continue_last, goal):
 def cmd_leader(a):
     cfg = load_config()
     repo = find_repo(a.repo)
+    if getattr(a, "mode", None):
+        # only changes the state: the dispatcher restarts the leader in its pane to match (within ~30s)
+        set_leader_mode(repo, cfg, a.mode)
+        print_leader_mode(repo, cfg)
+        return
+    # the prompt file is rewritten on every start, so a mode switch always gets the current leader.md (it has no
+    # agent-specific wording; the fallback leader's briefing is its first message)
     prompt = LEADER_PROMPT.read_text() if LEADER_PROMPT.exists() else ""
     prompt = prompt.replace("{{REPO}}", str(repo.root)).replace("{{WORKERS}}", str(cfg["workers"])).replace("{{TIERS}}", "\n".join(
         f"- {k}: {', '.join(v)}" for k, v in cfg["tiers"].items()))
     # via a file: long multi-line arguments don't survive Windows .cmd shims
     pfile = repo.dir / "leader_prompt.md"
     pfile.write_text(prompt, encoding="utf-8")
-    if (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini"):
+    st = leader_mode(repo, cfg)
+    if st["mode"] == "fallback":
+        return run_fallback_leader(a, cfg, repo, pfile, st)
+    if is_agy_agent(cfg.get("leader_agent")):
         if a.goal_file:
             a.goal = Path(a.goal_file).read_text(encoding="utf-8").strip()
         cmd, env = leader_agy_cmd(cfg, repo, pfile, a.continue_last, a.goal)
@@ -3746,11 +4132,7 @@ def cmd_leader(a):
             deliver_leader(repo, a.goal)
         replace_process(cmd)
         return
-    cmd = [cfg["claude_path"], "--model", cfg["leader_model"], "--name", "hx-leader",
-           "--append-system-prompt-file", str(pfile),
-           "--allowedTools", "Bash(hx:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*)"]
-    if cfg.get("leader_permission_mode"):
-        cmd += ["--permission-mode", cfg["leader_permission_mode"]]
+    cmd = claude_leader_argv(cfg, pfile, cfg["leader_model"], "hx-leader")
     # the leader runs under a known session id, so resuming never picks up another conversation in this repo
     sid_file = repo.dir / "leader_session"
     sid = sid_file.read_text().strip() if sid_file.exists() else ""
@@ -3838,7 +4220,10 @@ def choose_mux(cfg, repo, forced=None):
     return "hc" if hc_available() else "herdr"
 
 
-def leader_running(pane):
+def leader_running(pane, agent=None):
+    """Some leader agent runs in the pane; with agent ("agy" | "claude"): that one (see leader_effective)."""
+    if agent:
+        return leader_agent_in_pane(pane) == agent
     if is_hc(pane):
         return hc_is_claude(pane)
     # Windows: ...\npm\claude.CMD; a Gemini leader (leader_agent agy) runs as agy / antigravity
@@ -3856,6 +4241,9 @@ def reattach(a, cfg, repo, found, kind="herdr"):
     new = {"mux": kind, "workspace": ws["id"], "leader_pane": None, "repo": str(repo.root),
            "slots": a.workers or sess.get("slots") or cfg["workers"]}
     actions = []
+    eff = leader_effective(cfg, repo)  # which leader the mode (.hx/leader_mode.json) asks for
+    if eff["mode"] == "fallback":
+        actions.append(f"leader mode: fallback ({eff['agent']} · {eff['model']} on {eff['account']}) — `hx leader-mode`")
     if kind == "hc" and "leader" not in ws["panes"] and not a.no_leader:
         # the leader terminal is gone (its tab closed) but the space survives: open a new one
         addr, err = hc_spawn(repo, ws["id"], "leader", repo.root, "leader")
@@ -3869,6 +4257,13 @@ def reattach(a, cfg, repo, found, kind="herdr"):
             new["leader_pane"] = pane
             if a.no_leader:
                 actions.append("leader: skipped (--no-leader)")
+            elif leader_running(pane) and (leader_agent_in_pane(pane) or eff["agent"]) != eff["agent"]:
+                # the pane runs the other mode's leader (e.g. the dispatcher was down at the switch)
+                if a.goal:
+                    deliver_leader(repo, a.goal)
+                ok = restart_leader(repo, pane)
+                actions.append(f"leader: {'switched' if ok else 'could not switch'} to the {eff['mode']} leader "
+                               f"({eff['agent']} · {eff['model']})")
             elif leader_running(pane):
                 if a.goal:
                     deliver_leader(repo, a.goal)
@@ -3938,6 +4333,9 @@ def cmd_up(a):
             # long/non-ASCII goals go through a file instead of the command line
             (repo.dir / "goal.txt").write_text(a.goal, encoding="utf-8")
             goal = " --goal-file .hx/goal.txt"
+        eff = leader_effective(cfg, repo)
+        if eff["mode"] == "fallback":  # `hx leader` starts the leader of the current mode
+            print(f"  {C['y']}leader mode fallback: {eff['agent']} · {eff['model']} on {eff['account']}{C['0']}")
         start_leader(leader, pane_cmd(repo, f"leader{goal}", hc=is_hc(leader)))
     # task workspaces of an earlier session point at workspaces that are gone
     if task_ws_path(repo).exists():
@@ -4138,11 +4536,16 @@ def main():
     p.add_argument("name")
     p.add_argument("--lines", type=int, default=40)
 
-    p = add("leader", cmd_leader, "run the leader (Claude Opus) here")
+    p = add("leader", cmd_leader, "run the leader here (the agent of the current leader mode)")
     p.add_argument("--goal")
     p.add_argument("--goal-file")
     p.add_argument("--continue-last", action="store_true", help="resume the previous leader conversation")
+    p.add_argument("--mode", choices=["primary", "fallback", "auto"],
+                   help="only set the leader mode (primary/fallback stick until auto); the dispatcher restarts the "
+                        "leader to match")
     p.add_argument("claude_args", nargs=argparse.REMAINDER)
+    p = add("leader-mode", cmd_leader_mode, "show the leader mode (Gemini leader or its Claude fallback)")
+    p.add_argument("--json", action="store_true")
     p = add("worker", cmd_worker, "headless worker loop in this terminal (instead of the dispatcher)")
     p.add_argument("name")
     add("dispatch", cmd_dispatch, "task dispatcher (hx up starts it in the background)")

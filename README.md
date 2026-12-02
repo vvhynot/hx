@@ -115,6 +115,7 @@ hx mode solo     # 승인하면 바로 main에 머지 + push + 이슈 닫기 (Gi
 | `hx log T-003 -f` | 워커 로그를 실시간으로 보기 |
 | `hx peek T-003` / `hx peek w2` / `hx peek leader` | 화면 엿보기 (herdr에 붙지 않고) |
 | `hx accounts` | 계정별 사용량과 쿨다운 상태 |
+| `hx leader-mode` | 리더 모드: Gemini 리더(primary) / 쿼터 소진 시 대신 도는 Claude 리더(fallback) |
 | `hx models --refresh` | 등급별 모델 순서와 지금 쓸 수 있는지 |
 
 ## 7. 직접 개입할 때 (평소엔 리더가 함)
@@ -177,6 +178,7 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Hydrogen�
 - 저장소별 상태: `<저장소>/.hx/` (git에서 자동 제외)
 - 잠자기 방지: 배정기가 떠 있는 동안 맥이 잠들지 않음 (`caffeinate`). 끄려면 `"prevent_sleep": false`.
 - 리더에게 가는 `[hx]` 알림: 리더가 승인 대화상자에 멈춰 있으면 `.hx/leader_queue.json`에 쌓였다가 풀리면 전달된다.
+- 리더 폴백 (`leader_agent: "agy"`일 때): 리더 계정의 Gemini 쿼터(5시간 또는 주간)가 바닥나면 배정기가 리더 창의 리더를 `leader_fallback`의 Claude 리더(기본 acc1 · claude-opus-5-5)로 바꿔 띄우고, 쿼터가 리셋되거나 두 창 모두 `resume_below_pct`(90%) 아래로 내려가면 Gemini 리더로 되돌린다(최소 10분 간격). 상태는 `.hx/leader_mode.json`, 확인은 `hx leader-mode`, 강제 전환은 `hx leader --mode fallback|primary` (`--mode auto`까지 유지). 전환 순간 리더가 하던 턴은 끊긴다.
 - herdr 세션: 기본 세션을 쓴다. 따로 쓰려면 `"herdr_session": "hx"` → 보기는 `herdr --session hx`.
 
 ## 11. 여러 컴퓨터 (`--on`)

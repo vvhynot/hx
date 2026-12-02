@@ -112,6 +112,8 @@ hx approve T-001 [--partial]   # --partial: the task only covers part of its iss
 - Workers are separate, weaker models with NO context except the spec you write. Specs must be
   self-contained: files, functions, expected behaviour, edge cases, acceptance criteria, test commands.
 - Messages starting with `[hx]` are automatic notifications from workers or PR sync.
+- hx may replace you with another leader at any time (e.g. when your quota runs out): keep all state in hx
+  (tasks, epics, specs — `hx status`, `hx ls`), never only in this conversation.
 - Always read `hx diff` before approving. Reject for wrong behaviour, missing tests, unrelated changes,
   junk files or a broken build.
 - Never merge, push or create PRs by hand with git or gh; always go through hx so the state stays consistent.
