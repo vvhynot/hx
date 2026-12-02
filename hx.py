@@ -2899,6 +2899,32 @@ def renew_agy_token(name):
     return True
 
 
+def agy_cli_weekly(name, group):
+    """Weekly bucket of a quota group as `agy -p /usage` reports it → {window, remainingFraction, resetTime} | None.
+    Cached 10 min per account; the run goes through the account's own environment."""
+    cache = acc_dir(name) / "usage-cli.json"
+    c = read_json(cache, {})
+    if now() - c.get("at", 0) < 600 and group in (c.get("groups") or {}):
+        return c["groups"][group]
+    try:
+        cfg = load_config()
+        r = subprocess.run([agent_bin(cfg, "antigravity"), "-p", "/usage", "--print-timeout", "40s"],
+                           env=agy_env(cfg, name), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=70)
+    except (OSError, subprocess.SubprocessError):
+        return (c.get("groups") or {}).get(group)
+    groups = dict(c.get("groups") or {})
+    for line in r.stdout.splitlines():
+        parts = [x.strip() for x in line.split("	")]
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)%", parts[2]) if len(parts) >= 4 else None
+        if m and "Weekly" in parts[1]:
+            g = "Gemini" if "Gemini" in parts[0] else "Claude"
+            groups[g] = {"window": "weekly", "remainingFraction": float(m.group(1)) / 100, "resetTime": parts[3]}
+    if groups:
+        write_json(cache, {"at": now(), "groups": groups})
+    return groups.get(group)
+
+
 def agy_usage(name):
     """Antigravity quota per model family: gem = Google's own models, tp = third-party (Claude / GPT-OSS).
     Uses the account's own sign-in token against Cloud Code's fetchAvailableModels (what agy itself does);
@@ -2971,20 +2997,12 @@ def agy_usage(name):
         try:
             groups = summary_groups(r.stdout)
             if not any("Gemini" in g.get("displayName", "") for g in groups):
-                # the daily host leaves the Gemini group out for some accounts (a Pro plan's, for one) although the
-                # app shows its weekly limit: the prod host has it. Its Claude / GPT numbers are stale, so only the
-                # Gemini group is taken from it.
-                r2 = subprocess.run(["curl", "-sS", "-m", "15", "-X", "POST", "-H", "@-", "-d", "{}",
-                                     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"],
-                                    input=hdr, capture_output=True, text=True, encoding="utf-8", timeout=20)
-                try:
-                    # weekly only: its 5h numbers lag, the live 5h value comes from fetchAvailableModels above
-                    for g in summary_groups(r2.stdout):
-                        if "Gemini" in g.get("displayName", ""):
-                            g["buckets"] = [b for b in g.get("buckets", []) if b.get("window") == "weekly"]
-                            groups.append(g)
-                except (ValueError, AttributeError):
-                    pass
+                # the quota service leaves the Gemini group out for some accounts (a Pro plan's, for one) although
+                # the app shows its weekly limit, and the prod host's copy lags. `agy -p /usage` prints what the
+                # app shows, so take the Gemini weekly bucket from it (cached 10 min: it starts an agy)
+                b = agy_cli_weekly(name, "Gemini")
+                if b:
+                    groups.append({"displayName": "Gemini Models", "buckets": [b]})
             closest, left = None, 2.0
             for g in groups:
                 for b in g.get("buckets", []):
