@@ -72,6 +72,20 @@
         "gemini-4-neon-*",
         "claude-*"
       ]
+    },
+    "claude-pro": {
+      "rank": 0,
+      "models": [
+        "claude:*opus*",
+        "claude:*sonnet*",
+        "claude:*haiku*"
+      ]
+    },
+    "max": {
+      "rank": 0,
+      "models": [
+        "*"
+      ]
     }
   },
   "account_slots": {

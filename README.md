@@ -123,6 +123,7 @@ hx new "제목" -t hard|normal|easy [-m 모델] [-e 에픽번호] [-a T-001] [--
 hx new -i 34 -t normal             # 이미 있는 GitHub 이슈 #34를 태스크로
 hx start T-005                     # backlog를 대기열로
 hx approve T-003                   # 승인 (팀: PR / 솔로: 머지)
+hx approve T-003 --partial         # 이슈 일부만 다룬 태스크: "Part of #N", 이슈는 열어 둠
 hx reject T-003 "고칠 점" -t hard  # 반려 + 난이도 올리기
 hx retry T-003 / hx cancel T-003 --clean
 hx sync                            # PR 머지 여부 바로 확인

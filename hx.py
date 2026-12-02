@@ -105,12 +105,17 @@ DEFAULT_CONFIG = {
     "fallback_models": ["claude:sonnet"],
     # what each plan may run (patterns on model IDs; agy's own list still applies) and its rank: when several
     # accounts can run a model, the lowest rank goes first, so paid quota is kept for what only it can do.
-    # Set an account's plan with `hx auth plan acc3 pro`; accounts without a plan run anything at rank 0.
+    # Set an account's plan with `hx auth plan acc3 pro`; accounts without a plan run anything at rank 0 except Fable.
+    # A user config's "plans" adds to / replaces these by name.
     "plans": {
         "free": {"rank": 1, "models": ["gemini-4-hydrogen-*"]},  # Google AI Free / Plus: Hydrogen only
         "plus": {"rank": 2, "models": ["gemini-4-hydrogen-*"]},
         # pro leaves Hydrogen to the cheaper accounts: its Gemini quota is shared with Carbon/Neon
         "pro": {"rank": 3, "models": ["gemini-4-carbon-*", "gemini-4-neon-*", "claude-*"]},
+        # Claude Pro: no Fable (`claude:fable` runs only on a Max account, and only when asked for with -m)
+        "claude-pro": {"rank": 0, "models": ["claude:*opus*", "claude:*sonnet*", "claude:*haiku*"]},
+        # Claude Max: everything, Fable included (Fable needs a plan that lists it; plan-less accounts never get it)
+        "max": {"rank": 0, "models": ["*"]},
     },
     "task_timeout": "60m",
     "quota_cooldown_min": 30,
@@ -267,7 +272,10 @@ def pid_alive(pid):
 def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     user = read_json(CONFIG_PATH, {})
+    plans = cfg["plans"]
     cfg.update(user)
+    # plans merge by name: a config written before a plan was added (e.g. claude-pro) still has it
+    cfg["plans"] = {**plans, **(user.get("plans") or {})}
     return cfg
 
 
@@ -1245,7 +1253,7 @@ def model_family(model):
     kind, mid = parse_model(model)
     if kind != "antigravity":
         m = mid.lower().split("@")[0]
-        fam = next((f for f in ("opus", "sonnet", "haiku") if f in m), m)
+        fam = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in m), m)
         return f"{kind}:{fam}"
     m = mid.lower()
     for x in ("neon", "argon", "carbon"):  # each Gemini 4 model has its own quota
@@ -1308,8 +1316,12 @@ def acc_plan(cfg, name):
 
 def plan_allows(cfg, name, model):
     kind, mid = parse_model(model)
-    pats = acc_plan(cfg, name)[1].get("models") or ["*"]
-    return any(fnmatch.fnmatchcase(mid if kind == "antigravity" else model, p) for p in pats)
+    plan, spec = acc_plan(cfg, name)
+    if model_family(model) == "claude:fable" and not (plan and plan in cfg.get("plans", {})):
+        return False  # Fable only on an account whose plan says so (`hx auth plan accN max`), never by default
+    pats = spec.get("models") or ["*"]
+    # match the normalized form, so `cc:opus` is checked as `claude:opus`
+    return any(fnmatch.fnmatchcase(mid if kind == "antigravity" else f"{kind}:{mid}", p) for p in pats)
 
 
 def account_runs(name, model, cfg=None):
@@ -1364,7 +1376,8 @@ def agy_quota_wait(name, model):
 
 def acquire_account(cfg, model, exclude=()):
     """Pick the least-used signed-in account of the model's agent for this model family.
-    Returns (name, wait_until)."""
+    Returns (name, wait_until, busy): busy = some account has quota for the model but no free slot right now,
+    so the caller should wait for it instead of falling back to another model."""
     fam = model_family(model)
     if (cfg.get("leader_agent") or "claude") in ("agy", "antigravity", "gemini") and "gemini" in model.lower()             and cfg.get("leader_account"):
         exclude = tuple(exclude) + (cfg["leader_account"],)  # the Gemini quota of that account is the leader's
@@ -1374,20 +1387,26 @@ def acquire_account(cfg, model, exclude=()):
              and (acc_dir(a) / "authed").exists() and (w := agy_quota_wait(a, model))}
     with flock(ACC_LOCK):
         st = acc_state_load()
-        best, best_key, earliest = None, None, None
+        best, best_key, earliest, busy = None, None, None, False
         for a in cfg["accounts"]:
             if a in exclude or not account_runs(a, model, cfg) or not (acc_dir(a) / "authed").exists():
                 continue
             e = acc_entry(st, a)
-            cap = account_slots(cfg, a)
-            if a in reserved or (cap and len(e["inflight"]) >= cap):
-                # full, or the rest is the leader's: try again in a few minutes
+            if a in reserved:
+                # the rest of its quota is the leader's: counts as used up, try again in a few minutes
                 soon = now() + 300
                 earliest = soon if earliest is None else min(earliest, soon)
                 continue
             cd = max(e["cooldown"].get(fam, 0), spent.get(a, 0))
             if cd > now():
                 earliest = cd if earliest is None else min(earliest, cd)
+                continue
+            cap = account_slots(cfg, a)
+            if cap and len(e["inflight"]) >= cap:
+                # has quota, just no free slot: a running task will free one soon
+                busy = True
+                soon = now() + 60
+                earliest = soon if earliest is None else min(earliest, soon)
                 continue
             # cheapest plan first (paid quota stays for what only it can run), then the least busy / used
             key = (acc_plan(cfg, a)[1].get("rank", 0), len(e["inflight"]), e["by_family"].get(fam, 0),
@@ -1399,7 +1418,7 @@ def acquire_account(cfg, model, exclude=()):
             e["inflight"].append({"pid": os.getpid(), "model": model})
             e["last_used"] = now()
             write_json(ACC_STATE, st)
-        return best, earliest
+        return best, earliest, busy
 
 
 def release_account(name, model, seconds, quota_hit, cfg):
@@ -1644,7 +1663,9 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
         log.flush()
         proc = subprocess.Popen(cmd, cwd=str(wt), env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-                                encoding="utf-8" if stdin_text else None, errors="replace" if stdin_text else None)
+                                encoding="utf-8" if stdin_text else None, errors="replace" if stdin_text else None,
+                                start_new_session=not WIN)  # own process group: kill_tree reaches its children
+        job = tree_job(proc)
         if stdin_text:
             try:
                 proc.stdin.write(stdin_text)
@@ -1653,34 +1674,54 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
                 pass
         out_lines = []
         cancelled = {"v": False}
+        read_done = threading.Event()
+
+        def stop():
+            # the agent's children (node behind a .cmd shim, test / dev servers) hold stdout open too: kill them all
+            kill_tree(proc, job)
+            if not read_done.wait(10):
+                kill_tree(proc, job, hard=True)
 
         def watch():
-            while proc.poll() is None:
-                cur = read_json(repo.tpath(t["id"]), {})
-                if cur.get("status") == "cancelled":
-                    cancelled["v"] = True
-                    proc.terminate()
-                    return
-                if now() - start > limit:
-                    log.write(f"\n===== hx: timeout after {cfg['task_timeout']} =====\n")
-                    proc.terminate()
-                    return
+            exited = None
+            while not read_done.is_set():
+                if proc.poll() is None:
+                    cur = read_json(repo.tpath(t["id"]), {})
+                    if cur.get("status") == "cancelled":
+                        cancelled["v"] = True
+                        stop()
+                        return
+                    if now() - start > limit:
+                        log.write(f"\n===== hx: timeout after {cfg['task_timeout']} =====\n")
+                        stop()
+                        return
+                else:
+                    # the agent is done but something it started still holds the output pipe open
+                    exited = exited or now()
+                    if now() - exited > 30:
+                        log.write("\n===== hx: agent exited; killing processes it left running =====\n")
+                        kill_tree(proc, job, hard=True)
+                        return
                 time.sleep(2)
 
         threading.Thread(target=watch, daemon=True).start()
         try:
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                log.write(line)
-                out_lines.append(line)
+            try:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    log.write(line)
+                    out_lines.append(line)
+            finally:
+                read_done.set()
             rc = proc.wait()
         except BaseException:
-            proc.terminate()
+            kill_tree(proc, job)
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                pass
+            kill_tree(proc, job, hard=True)
             with flock(repo.lock):
                 cur = read_json(repo.tpath(t["id"]), {})
                 if cur.get("status") == "running":
@@ -1690,6 +1731,43 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
             raise
         log.write(f"\n===== exit {rc} after {int(now() - start)}s =====\n")
     return rc, "".join(out_lines), now() - start, cancelled["v"]
+
+
+def tree_job(proc):
+    """Windows: put the agent in a Job Object so kill_tree reaches every process it starts (None elsewhere)."""
+    if not WIN:
+        return None
+    try:
+        k = ctypes.windll.kernel32
+        k.CreateJobObjectW.restype = ctypes.c_void_p
+        job = k.CreateJobObjectW(None, None)
+        if job and k.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(proc._handle))):
+            return job
+        if job:
+            k.CloseHandle(ctypes.c_void_p(job))
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def kill_tree(proc, job=None, hard=False):
+    """Stop the agent and everything it started (terminate() alone leaves the children holding the pipe)."""
+    try:
+        if WIN:
+            if job:
+                ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(job), 1)
+            else:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30,
+                               creationflags=NO_WINDOW)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL if hard else signal.SIGTERM)  # start_new_session: pgid == pid
+        return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill() if hard else proc.terminate()
+    except OSError:
+        pass
 
 
 def agy_interactive(cfg, repo, model):
@@ -1902,8 +1980,8 @@ def process_task(repo, cfg, worker, t):
     used_models = [model]
     capacity_tries = 0
     while True:
-        account, wait_until = acquire_account(cfg, model, exclude=tried)
-        if not account and (wait_until or tried) and not t.get("model"):
+        account, wait_until, busy = acquire_account(cfg, model, exclude=tried)
+        if not account and not busy and (wait_until or tried) and not t.get("model"):
             # out of quota for this model on every account → fall back (explicit -m models never switch)
             nxt = next_fallback(cfg, t, used_models)
             if nxt:
@@ -1923,7 +2001,10 @@ def process_task(repo, cfg, worker, t):
                 t.pop("running_worker", None)
                 repo.save(t)
                 w = int(wait_until - now())
-                print(f"{C['y']}all accounts cooling down for {model_family(model)}; waiting {w // 60}m{C['0']}")
+                if busy:
+                    print(f"{C['y']}every account for {model} is busy (account_slots); waiting for a free slot{C['0']}")
+                else:
+                    print(f"{C['y']}all accounts cooling down for {model_family(model)}; waiting {w // 60}m{C['0']}")
                 set_worker_state(repo, worker, status="cooldown", task=None)
                 time.sleep(min(max(w, 30), 600))
                 return
@@ -2235,7 +2316,43 @@ def reconcile(repo, slots, log):
             task_ws_set(repo, tid, {"label": want})
 
 
+def dispatch_lock(repo):
+    """Take .hx/dispatch.lock without waiting: the open file if we hold it now, None if a dispatcher does.
+    The OS drops the lock when its holder dies, so unlike a pid it can't point at an unrelated process."""
+    p = repo.dir / "dispatch.lock"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    f = open(p, "a+")
+    try:
+        if WIN:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def dispatch_unlock(f):
+    if not f or f.closed:
+        return
+    try:
+        if WIN:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    f.close()
+
+
 def dispatch_pid(repo):
+    """pid of this repo's live dispatcher, else 0 — only while it holds dispatch.lock (a stale dispatch.pid can
+    name a reused pid after a crash / reboot; Windows' os.kill skips the dispatcher's own cleanup)."""
+    f = dispatch_lock(repo)
+    if f:
+        dispatch_unlock(f)
+        return 0
     try:
         pid = int((repo.dir / "dispatch.pid").read_text().strip())
     except (OSError, ValueError):
@@ -2262,6 +2379,8 @@ def stop_dispatcher(repo):
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
+        if WIN:  # TerminateProcess: the dispatcher's finally never runs, so clear its pid file here
+            (repo.dir / "dispatch.pid").unlink(missing_ok=True)
     return pid
 
 
@@ -2272,14 +2391,14 @@ def cmd_dispatch(a):
     cfg = load_config()
     repo = find_repo(a.repo)
     pidf = repo.dir / "dispatch.pid"
-    other = dispatch_pid(repo)
+    lockf = None
     for _ in range(50):  # a restart after an hx update starts the new process while the old one is still exiting
-        if not other or other == os.getpid():
+        lockf = dispatch_lock(repo)
+        if lockf:
             break
         time.sleep(0.2)
-        other = dispatch_pid(repo)
-    if other and other != os.getpid():
-        die(f"a dispatcher is already running for this repo (pid {other})")
+    if not lockf:
+        die(f"a dispatcher is already running for this repo (pid {dispatch_pid(repo) or '?'})")
     pidf.write_text(str(os.getpid()))
     keep_awake(cfg)
 
@@ -2295,6 +2414,7 @@ def cmd_dispatch(a):
                 # Windows has no exec: the new process starts while this one waits for it, so release the pid file
                 # first or the new dispatcher sees this one and quits (leaving no dispatcher at all)
                 pidf.unlink(missing_ok=True)
+                dispatch_unlock(lockf)
                 replace_process([sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
             cfg = load_config()
             sess = read_json(repo.session, {})
@@ -2330,6 +2450,7 @@ def cmd_dispatch(a):
                 pidf.unlink()
         except OSError:
             pass
+        dispatch_unlock(lockf)
 
 
 def cmd_run(a):
@@ -2609,7 +2730,8 @@ def approve_team(a, cfg, repo):
         verb = "updated"
     else:
         report = (last.get("report") or "").strip()[-4000:]
-        body = (f"Closes #{t['issue']}\n\n" if t.get("issue") else "")
+        kw = "Part of" if a.partial else "Closes"  # --partial: the issue stays open
+        body = (f"{kw} #{t['issue']}\n\n" if t.get("issue") else "")
         body += f"## Worker report\n\n{report or '-'}\n\n---\n"
         body += (f"hx {t['id']} · tier {t['tier']} · {last.get('worker')} · {last.get('model')} · "
                  f"approved by hx leader after {rounds} review round(s)")
@@ -2626,6 +2748,8 @@ def approve_team(a, cfg, repo):
         t = repo.load(t["id"])
         t["status"] = "pr"
         t["pr"], t["pr_url"] = num, url
+        if a.partial:
+            t["partial"] = True
         repo.save(t)
     print(f"{C['g']}PR #{num} {verb}{C['0']} for {t['id']} → {url}")
     if cfg.get("auto_merge") and not a.no_merge:
@@ -2656,7 +2780,7 @@ def approve_solo(a, cfg, repo):
             die(f"{t['id']} has no commits to merge — reject or cancel it instead")
         msg = a.message or f"hx: merge {t['id']} {t['title']}"
         if t.get("issue"):
-            msg += f"\n\nCloses #{t['issue']}"
+            msg += f"\n\n{'Part of' if a.partial else 'Closes'} #{t['issue']}"
         r = git(repo.root, "merge", "--no-ff", "-m", msg, t["branch"], check=False)
         if r.returncode != 0:
             git(repo.root, "merge", "--abort", check=False)
@@ -2672,6 +2796,8 @@ def approve_solo(a, cfg, repo):
         t["status"] = "merged"
         t["merged_at"] = now()
         t["merge_commit"] = git(repo.root, "rev-parse", "HEAD").stdout.strip()
+        if a.partial:
+            t["partial"] = True
         repo.save(t)
         if not a.keep:
             remove_worktree(repo, t, delete_branch=True)
@@ -2684,7 +2810,7 @@ def approve_solo(a, cfg, repo):
                 print(f"pushed {t['base']} → {remote}")
             else:
                 print(f"{C['y']}push failed (merge kept locally):{C['0']}\n{r.stdout.strip()}")
-    if t.get("issue") and shutil.which("gh"):
+    if t.get("issue") and not t.get("partial") and shutil.which("gh"):
         gh(repo, "issue", "close", str(t["issue"]), "--comment",
            f"Merged in {t['merge_commit'][:9]} (hx {t['id']}, solo mode).", check=False)
     unblocked = [x["id"] for x in repo.all() if x["status"] == "queued" and t["id"] in (x.get("depends_on") or [])
@@ -3715,7 +3841,8 @@ def choose_mux(cfg, repo, forced=None):
 def leader_running(pane):
     if is_hc(pane):
         return hc_is_claude(pane)
-    return bool(re.search(r"(^|[\\/\s])claude\b", pane_procs(pane), re.M | re.I))  # Windows: ...\npm\claude.CMD
+    # Windows: ...\npm\claude.CMD; a Gemini leader (leader_agent agy) runs as agy / antigravity
+    return bool(re.search(r"(^|[\\/\s])(claude|agy|antigravity|gemini)\b", pane_procs(pane), re.M | re.I))
 
 
 def reattach(a, cfg, repo, found, kind="herdr"):
@@ -4069,6 +4196,8 @@ def main():
     p.add_argument("--keep", action="store_true", help="keep worktree/branch")
     p.add_argument("--no-push", action="store_true", help="skip auto_push for this merge")
     p.add_argument("--no-merge", action="store_true", help="team: only open the PR even if auto_merge is on")
+    p.add_argument("--partial", action="store_true",
+                   help="the task only covers part of its issue: write 'Part of #N', keep the issue open")
     p.add_argument("--force", action="store_true")
     p = add("reject", cmd_reject, "send a task back with feedback")
     p.add_argument("id")

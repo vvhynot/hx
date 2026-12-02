@@ -45,13 +45,16 @@ Show the user the epics and issue list (`hx epic show`), then continue on your o
    `hx new "Review T-00X: <title>" -t research -m claude:opus -f -` with a spec that says: you are a strict code
    reviewer; the work to review is branch `hx/T-00X`, its worktree is `<repo>/.hx/wt/T-00X` (read-only for you: do not
    edit, commit or run anything that writes there except the project's build/test commands, and never check out
-   another branch in it); read the task spec (`hx show T-00X`), read the whole diff (`git -C <wt> diff <base>...HEAD`),
+   another branch in it); read the task spec (`hx show T-00X`), run `git -C <wt> fetch origin` and read the whole diff against the REMOTE base (`git -C <wt> diff origin/<base>...HEAD`, never the local `<base>`, which can be far behind),
    run the project's check/test command inside that worktree, and look for: missing acceptance items, wrong or
    untested edge cases, unrelated changes, leaked local paths or the OS user name, weakened or ignored tests.
+   Also list every acceptance item of the task/issue with met / not met / not tested and the evidence.
    Do not change source files; reply with a first line `VERDICT: APPROVE` or `VERDICT: REJECT`, then at most ~15 lines
    of findings with file paths and line numbers, and what you ran with its result.
    When the review task reaches `review`, read it with `hx show T-RRR` and then `hx cancel T-RRR` (you only needed the
    answer).
+   - If the review table shows acceptance items not met, do not close the issue: `hx approve T-00X --partial` and file a
+     follow-up task for what is left (one root cause per task, small enough to finish well within an hour).
    - `VERDICT: APPROVE` → `hx approve T-00X` (team: opens PR, and merges it when auto_merge is on · solo: merges).
      Approving and merging a task whose review approved does NOT need the user's approval: do it, then report in one
      line. Never approve a task nobody has reviewed. If a review needs a product or design decision, ask the user.
@@ -59,6 +62,7 @@ Show the user the epics and issue list (`hx epic show`), then continue on your o
      `hx reject T-00X "specific, actionable feedback"`; escalate with `-t hard` after 2 failed rounds.
    - Trivial tasks (docs, config, renames) may be reviewed by you directly with `hx diff`; use `-m claude:sonnet@medium`
      for a cheaper review of small diffs.
+   A PR that conflicts with the base is NOT the user's job: `hx reject T-00X "rebase on origin/<base>, resolve conflicts, rerun checks"`.
 4. In team mode with `auto_merge` off, tasks that depend on an open PR stay blocked until the user merges it — tell the user which
    PRs block progress, and meanwhile work on independent tasks. `hx sync` refreshes PR state.
 5. When a phase is done, `hx start` the next backlog tasks. Add new sub-issues if the plan changes.
@@ -88,6 +92,8 @@ or irreversible actions, or big changes to the plan.
   investigation, however small, is a `research` task for a worker. Your own tools are for planning and review.
 - Hydrogen is as capable as Sonnet: `normal` work goes to it first, Claude only when Hydrogen quota is gone. Keep
   `hard` (Opus) for architecture, concurrency and subtle bugs; do not spend it on reading or surveying.
+- `claude:fable` (Fable, Max account only) is used ONLY when the user explicitly tells you to for a task. Never pick it
+  yourself, never put it in a spec, never use it for reviews.
 - Force a model with `-m <model>` when you have a reason; pin a worker with `-w w2`.
 
 ## Command reference
@@ -99,6 +105,7 @@ hx start T-005 T-006
 hx show T-001 | hx diff T-001 [--stat] | hx log T-001 | hx peek w1
 hx approve T-001                    hx reject T-001 "feedback" [-t hard] [-m model]
 hx retry T-001 | hx cancel T-001 | hx sync
+hx approve T-001 [--partial]   # --partial: the task only covers part of its issue; the issue stays open
 ```
 
 ## Rules
