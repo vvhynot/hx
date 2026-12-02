@@ -3871,16 +3871,89 @@ def leader_mode_decide(st, q, cfg, t=None):
     return None
 
 
+SHELL_EXES = ("powershell", "pwsh", "cmd", "bash", "zsh", "sh", "nu")
+
+
+def is_shell_proc(name, argv=None):
+    """True when the foreground process (hc get → foreground.name / argv) is a plain shell."""
+    exe = name or ((argv or [None])[0])
+    if not exe:
+        return False
+    exe = re.split(r"[\\/]", str(exe).strip('"'))[-1].lower()
+    return re.sub(r"\.exe$", "", exe) in SHELL_EXES
+
+
+QUOTA_RESET_RE = re.compile(r"resets?\s+in\s+((?:\d+\s*[hms]\s*)+)", re.I)
+
+
+def parse_quota_reset(text):
+    """Seconds until the quota resets, from an agy "Individual quota reached. ... Resets in 2h40m34s." message in
+    the last 40 lines of `text`, plus the matched line (to recognise the same message later); None if absent."""
+    lines = [x for x in (text or "").splitlines() if x.strip()][-40:]
+    if not any("quota reached" in x.lower() for x in lines):
+        return None
+    for line in reversed(lines):
+        m = QUOTA_RESET_RE.search(line)
+        if m:
+            secs = sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u.lower()]
+                       for n, u in re.findall(r"(\d+)\s*([hms])", m.group(1), re.I))
+            return secs, line.strip()
+    return None
+
+
+def pane_tail(pane, lines=40):
+    if is_hc(pane):
+        return hc_text("read", "--lines", str(lines), pane, timeout=15)
+    r = herdr_run("pane", "read", pane, "--source", "recent-unwrapped", "--lines", str(lines), timeout=15)
+    return r.stdout if r else ""
+
+
+_PANE_QUOTA_SEEN = {}  # matched quota line -> when first seen (a message left on screen keeps its first time)
+
+
+def leader_pane_quota_wait(repo, t=None):
+    """When the agy leader's pane shows "quota reached ... Resets in XhYmZs": the time the quota is back (+60s),
+    counted from when that message was first seen. None otherwise (also when the pane runs no agy leader)."""
+    t = t or now()
+    pane = read_json(repo.session, {}).get("leader_pane")
+    if not pane or leader_agent_in_pane(pane) != "agy":
+        return None
+    hit = parse_quota_reset(pane_tail(pane, 40))
+    if not hit:
+        return None
+    secs, line = hit
+    first = _PANE_QUOTA_SEEN.setdefault(line, t)
+    if len(_PANE_QUOTA_SEEN) > 50:
+        for k in list(_PANE_QUOTA_SEEN)[:-10]:
+            _PANE_QUOTA_SEEN.pop(k, None)
+    wait = first + secs + 60
+    return wait if wait > t else None
+
+
+def merge_pane_quota(q, wait, cfg):
+    """Fold the pane-text quota wait into the usage-based quota `q` (None = unknown)."""
+    if not wait:
+        return q
+    if not q:
+        return {"account": primary_leader_account(cfg), "wait": wait, "h5": None, "week": None, "src": "pane"}
+    return {**q, "wait": max(q.get("wait") or 0, wait)}
+
+
 def leader_agent_in_pane(pane):
     """Which leader agent the pane runs: "agy" | "claude" | None. Judged by the executable of each foreground
     process (not the whole command line: the fallback leader's first message talks about Gemini)."""
     if is_hc(pane):
+        # hc's `agent` label is sticky: it still says "antigravity" after agy exits and the pane is back at its
+        # shell prompt. A plain shell in the foreground means no agent runs, whatever the label says.
+        fg = (hc_term(pane) or {}).get("foreground") or {}
+        if is_shell_proc(fg.get("name"), fg.get("argv")):
+            return None
         a = str((hc_live().get(pane) or {}).get("agent", "")).lower()
         if a.startswith("claude"):
             return "claude"
         if a.startswith(("antigravity", "agy", "gemini")):
             return "agy"
-        procs = hc_procs(pane)
+        procs = " ".join(fg.get("argv") or [])
     else:
         procs = pane_procs(pane)
     found = None
@@ -3956,6 +4029,10 @@ def leader_watch(repo, cfg, log=print, sync=False):
                 q = leader_quota(cfg)
             except Exception:
                 q = None
+            try:  # the usage API can lag (99.1% shown while agy already says "quota reached"): read the pane too
+                q = merge_pane_quota(q, leader_pane_quota_wait(repo), cfg)
+            except Exception:
+                pass
             W["res"] = (q,)
         if sync:
             look()
