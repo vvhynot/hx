@@ -976,8 +976,49 @@ def ensure_keychain(home):
     run(["security", "unlock-keychain", "-p", KEYCHAIN_PW, str(kc)], env=env, check=False)
 
 
+# Variables that bind a process to one account. A process started from an account-bound session (the fallback
+# leader runs under its account) inherits them, and every child would silently use that account's sign-in.
+ACCOUNT_VARS = ("HX_ACCOUNT", "HX_REAL_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "CODEX_HOME",
+                "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+# what agy_env sets on top (HOME-style overrides, the fake SSH session, gh's config)
+AGY_VARS = ("HOME", "USERPROFILE", "APPDATA", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "GH_CONFIG_DIR")
+FAKE_SSH = {"SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 22", "SSH_CLIENT": "127.0.0.1 0 22", "SSH_TTY": "/dev/pts/0"}
+
+
+def _under_accounts(v):
+    root = os.path.normcase(os.path.abspath(str(HX_HOME / "accounts")))
+    try:
+        p = os.path.normcase(os.path.abspath(str(v)))
+    except (TypeError, ValueError):
+        return False
+    return p == root or p.startswith(root + os.sep)
+
+
+def clean_env(base=None, drop_key=True):
+    """`base` (os.environ) without any account binding: the account vars are dropped, an account HOME is put back
+    to the real one. drop_key=False keeps ANTHROPIC_API_KEY (the base for building an account's own env)."""
+    env = dict(os.environ if base is None else base)
+    for k in ("HX_ACCOUNT", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR") + \
+            (("ANTHROPIC_API_KEY",) if drop_key else ()):
+        env.pop(k, None)
+    for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "GH_CONFIG_DIR"):
+        if k in env and _under_accounts(env[k]):
+            env.pop(k)
+    for k, v in FAKE_SSH.items():
+        if env.get(k) == v:
+            env.pop(k)
+    if _under_accounts(env.get("HOME", "")):
+        env["HOME"] = str(REAL_HOME)
+    if WIN:
+        if _under_accounts(env.get("USERPROFILE", "")):
+            env["USERPROFILE"] = str(REAL_HOME)
+        if _under_accounts(env.get("APPDATA", "")):
+            env["APPDATA"] = str(REAL_HOME / "AppData" / "Roaming")
+    return env
+
+
 def agy_env(cfg, name):
-    env = dict(os.environ)
+    env = clean_env(drop_key=False)
     home = prepare_home(cfg, name)
     if MAC:
         ensure_keychain(home)
@@ -1131,7 +1172,7 @@ def account_env(cfg, name):
     kind = acc_kind(name)
     if kind == "antigravity":
         return agy_env(cfg, name)
-    env = dict(os.environ, HX_REAL_HOME=str(REAL_HOME), HX_ACCOUNT=name)
+    env = dict(clean_env(drop_key=False), HX_REAL_HOME=str(REAL_HOME), HX_ACCOUNT=name)
     d = acc_dir(name) / kind
     d.mkdir(parents=True, exist_ok=True)
     if kind == "claude":
@@ -1885,16 +1926,22 @@ def agy_interactive(cfg, repo, model):
 
 def _launcher_script(env, wt, agy, argv, path):
     """A shell script that sets the account's environment and runs agy → argv to start it with `hc run`.
-    (hc starts programs in the core's environment, so the per-account HOME etc. travel in the script.)"""
-    keys = {k: v for k, v in env.items() if re.fullmatch(r"\w+", k) and (os.environ.get(k) != v or k.lower() == "path")}
+    (hc starts programs in the core's environment, so the per-account HOME etc. travel in the script.)
+    The account vars are always written (and unset when the account has none): the core's environment is not
+    this process's, so "same as os.environ" says nothing about what the agent would get."""
+    always = ACCOUNT_VARS + AGY_VARS
+    keys = {k: v for k, v in env.items() if re.fullmatch(r"\w+", k)
+            and (k in always or os.environ.get(k) != v or k.lower() == "path")}
+    unset = [k for k in always if k not in env]
     if WIN:
         q = lambda x: "'" + str(x).replace("'", "''") + "'"
-        lines = [f"$env:{k} = {q(v)}" for k, v in keys.items()]
+        lines = [f"Remove-Item Env:{k} -ErrorAction SilentlyContinue" for k in unset]
+        lines += [f"$env:{k} = {q(v)}" for k, v in keys.items()]
         lines += [f"Set-Location -LiteralPath {q(wt)}", "& " + " ".join([q(agy)] + [q(a) for a in argv]),
                   "exit $LASTEXITCODE"]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")  # BOM: Windows PowerShell reads UTF-8 with it
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)]
-    lines = [f"export {k}={shlex.quote(v)}" for k, v in keys.items()]
+    lines = [f"unset {k}" for k in unset] + [f"export {k}={shlex.quote(v)}" for k, v in keys.items()]
     lines += [f"cd {shlex.quote(str(wt))}", "exec " + " ".join(shlex.quote(x) for x in [agy] + argv)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return ["sh", str(path)]
@@ -1920,6 +1967,12 @@ def claude_seed_config(account, *dirs):
         if not st.get("skipDangerousModePermissionPrompt"):
             st["skipDangerousModePermissionPrompt"] = True
             write_json(sp, st)
+
+
+def at_bypass_accept_screen(screen):
+    """claude's "Bypass Permissions mode … Yes, I accept" screen: it waits for a human forever."""
+    s = (screen or "").lower()
+    return "bypass permissions mode" in s and "yes, i accept" in s
 
 
 def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
@@ -1973,6 +2026,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     limit = duration_sec(cfg["task_timeout"]) + 120
     start, seen_working, done_at, blocked_at = now(), False, None, None
     status, cancelled, timed_out, rc, why = None, False, False, 0, ""
+    at_accept, last_peek = False, 0
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
         print(f"▶ interactive {kind} in terminal {addr} (listed under the leader in the app); report → {report.name}")
@@ -1992,6 +2046,16 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                 why = f"{kind} exited before finishing"
                 break
             status = info.get("status")
+            # fail fast at the bypass-permissions accept screen (it never goes away by itself); never press a key
+            # there — accepting is the user's decision
+            if kind == "claude" and not seen_working and now() - last_peek >= 10:
+                last_peek = now()
+                if at_bypass_accept_screen(hc_text("read", "--lines", "60", addr)):
+                    at_accept = True
+                    rc, why = 1, (f"claude is at the bypass-permissions accept screen (account {account}): accept it "
+                                  f"once with CLAUDE_CONFIG_DIR={acc_dir(account) / 'claude'} claude "
+                                  f"--dangerously-skip-permissions")
+                    break
             if status == "working":
                 seen_working, done_at, blocked_at = True, None, None
             elif status in ("done", "idle") and (seen_working or info.get("turn", 0) >= 1):
@@ -2011,15 +2075,17 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
             out = report.read_text(encoding="utf-8", errors="replace")
         else:
             out = screen
-        # end agy: ctrl+c twice, then make sure the terminal is gone (its record too)
-        hc("keys", addr, "ctrl+c")
-        time.sleep(1)
-        hc("keys", addr, "ctrl+c")
-        for _ in range(10):
+        # end agy: ctrl+c twice, then make sure the terminal is gone (its record too). At the accept screen no key
+        # is pressed at all: the terminal is just killed.
+        if not at_accept:
+            hc("keys", addr, "ctrl+c")
             time.sleep(1)
-            cur = hc_term(addr) or {}
-            if cur.get("state") != "live":
-                break
+            hc("keys", addr, "ctrl+c")
+            for _ in range(10):
+                time.sleep(1)
+                cur = hc_term(addr) or {}
+                if cur.get("state") != "live":
+                    break
         hc_kill(addr)
         if why:
             out = f"{why}\n\n{screen}"
@@ -2445,7 +2511,7 @@ def launch_task(repo, cfg, t, slot, sess, log):
         log(f"{t['id']} → {slot} in {'the app' if is_hc(pane) else 'herdr'} {ws} ({label})")
         return
     spawn_detached([sys.executable, str(Path(__file__).resolve()), "-C", str(repo.root), "run", t["id"], "--slot", slot],
-                   repo.logs / f"{t['id']}.out", herdr_env())
+                   repo.logs / f"{t['id']}.out", clean_env(herdr_env()))
     log(f"{t['id']} → {slot} (headless)")
 
 
@@ -2526,8 +2592,10 @@ def dispatch_pid(repo):
 def start_dispatcher(repo):
     if dispatch_pid(repo):
         return False
+    # clean: a dispatcher started from an account-bound session (the fallback leader) must not pass that account
+    # on to every runner and worker
     spawn_detached([sys.executable, str(Path(__file__).resolve()), "-C", str(repo.root), "dispatch"],
-                   repo.logs / "dispatch.log", herdr_env())
+                   repo.logs / "dispatch.log", clean_env(herdr_env()))
     for _ in range(50):
         time.sleep(0.1)
         if dispatch_pid(repo):
@@ -2578,7 +2646,7 @@ def cmd_dispatch(a):
                 # first or the new dispatcher sees this one and quits (leaving no dispatcher at all)
                 pidf.unlink(missing_ok=True)
                 dispatch_unlock(lockf)
-                replace_process([sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+                replace_process([sys.executable, os.path.abspath(__file__), *sys.argv[1:]], clean_env())
             cfg = load_config()
             sess = read_json(repo.session, {})
             slots = [f"w{i}" for i in range(1, int(sess.get("slots") or cfg["workers"]) + 1)]
