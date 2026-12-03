@@ -24,6 +24,7 @@ import uuid
 import sys
 import threading
 import time
+import types
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -255,7 +256,8 @@ def replace_process(cmd, env=None):
     os.execvpe(cmd[0], cmd, env)
 
 
-def pid_alive(pid):
+def pid_alive(pid, started=None):
+    """started: proc_start() recorded with the pid — a live pid with another start time is a reused pid."""
     if not pid or int(pid) <= 0:
         return False  # os.kill(0, …) targets the whole process group and would always "succeed"
     if WIN:  # os.kill(pid, 0) would send CTRL_C_EVENT on Windows
@@ -266,12 +268,55 @@ def pid_alive(pid):
         code = ctypes.c_ulong()
         ok = k.GetExitCodeProcess(h, ctypes.byref(code))
         k.CloseHandle(h)
-        return bool(ok) and code.value == 259  # STILL_ACTIVE
+        alive = bool(ok) and code.value == 259  # STILL_ACTIVE
+    else:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except (OSError, TypeError):
+            alive = False
+    if alive and started is not None:
+        cur = proc_start(pid)
+        return cur is None or cur == started
+    return alive
+
+
+def proc_start(pid):
+    """Start time of a process as an opaque value (None if unknown): tells a pid apart from its later reuse."""
     try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, TypeError):
-        return False
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if WIN:
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return None
+        try:
+            ft = [ctypes.c_ulonglong() for _ in range(4)]  # creation, exit, kernel, user (FILETIME)
+            return ft[0].value if k.GetProcessTimes(h, *[ctypes.byref(x) for x in ft]) else None
+        finally:
+            k.CloseHandle(h)
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])  # field 22: starttime
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+_MY_START = []
+
+
+def my_start():
+    if not _MY_START:
+        _MY_START.append(proc_start(os.getpid()))
+    return _MY_START[0]
 
 
 def load_config():
@@ -1309,7 +1354,7 @@ def acc_entry(st, name):
     e.setdefault("cooldown", {})
     e.setdefault("inflight", [])
     e.setdefault("last_used", 0)
-    e["inflight"] = [x for x in e["inflight"] if pid_alive(x.get("pid"))]
+    e["inflight"] = [x for x in e["inflight"] if pid_alive(x.get("pid"), x.get("pstart"))]
     return e
 
 
@@ -1446,7 +1491,7 @@ def acquire_account(cfg, model, exclude=(), repo=None):
                 best, best_key = a, key
         if best:
             e = acc_entry(st, best)
-            e["inflight"].append({"pid": os.getpid(), "model": model})
+            e["inflight"].append({"pid": os.getpid(), "pstart": my_start(), "model": model})
             e["last_used"] = now()
             write_json(ACC_STATE, st)
         return best, earliest, busy
@@ -1593,7 +1638,7 @@ def build_prompt(t, worker, wt, conflict):
 def set_worker_state(repo, worker, **kw):
     p = repo.workers / f"{worker}.json"
     d = read_json(p, {})
-    d.update(kw, pid=os.getpid(), ts=now())
+    d.update(kw, pid=os.getpid(), pstart=my_start(), ts=now())
     write_json(p, d)
 
 
@@ -1713,12 +1758,15 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
         out_lines = []
         cancelled = {"v": False}
         read_done = threading.Event()
+        gave_up = threading.Event()  # killed, but something outside the tree still holds the pipe open
 
         def stop():
             # the agent's children (node behind a .cmd shim, test / dev servers) hold stdout open too: kill them all
             kill_tree(proc, job)
             if not read_done.wait(10):
                 kill_tree(proc, job, hard=True)
+                if not read_done.wait(20):
+                    gave_up.set()
 
         def watch():
             exited = None
@@ -1739,20 +1787,35 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
                     if now() - exited > 30:
                         log.write("\n===== hx: agent exited; killing processes it left running =====\n")
                         kill_tree(proc, job, hard=True)
+                        if not read_done.wait(20):
+                            gave_up.set()
                         return
                 time.sleep(2)
 
-        threading.Thread(target=watch, daemon=True).start()
-        try:
+        def pump():
             try:
                 for line in proc.stdout:
                     sys.stdout.write(line)
                     sys.stdout.flush()
                     log.write(line)
                     out_lines.append(line)
+            except (OSError, ValueError):
+                pass
             finally:
                 read_done.set()
-            rc = proc.wait()
+
+        threading.Thread(target=watch, daemon=True).start()
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            # read in a thread: a pipe held open by an escaped process must not keep this run (and its slot) forever
+            while not read_done.wait(1):
+                if gave_up.is_set():
+                    log.write("\n===== hx: output still held open after the kill; leaving it =====\n")
+                    break
+            try:
+                rc = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                rc = 1
         except BaseException:
             kill_tree(proc, job)
             try:
@@ -2034,6 +2097,7 @@ def process_task(repo, cfg, worker, t):
         if not account:
             if wait_until:
                 # every account cooling down for this model family: hand task back and wait
+                set_worker_state(repo, worker, status="cooldown", task=None)
                 t = repo.load(t["id"])
                 t["status"] = "queued"
                 t.pop("running_worker", None)
@@ -2043,7 +2107,6 @@ def process_task(repo, cfg, worker, t):
                     print(f"{C['y']}every account for {model} is busy (account_slots); waiting for a free slot{C['0']}")
                 else:
                     print(f"{C['y']}all accounts cooling down for {model_family(model)}; waiting {w // 60}m{C['0']}")
-                set_worker_state(repo, worker, status="cooldown", task=None)
                 time.sleep(min(max(w, 30), 600))
                 return
             reason = f"no signed-in {parse_model(model)[0]} account (run `hx auth add`)" if not tried else \
@@ -2257,7 +2320,69 @@ def slot_busy(repo, slot):
     w = slot_state(repo, slot)
     if w.get("status") == "starting":
         return now() - w.get("ts", 0) < 120
-    return w.get("status") in ("running", "cooldown") and pid_alive(w.get("pid"))
+    return w.get("status") in ("running", "cooldown") and pid_alive(w.get("pid"), w.get("pstart"))
+
+
+def drop_inflight(pid):
+    """Free the account slots a (dead or killed) runner still holds."""
+    with flock(ACC_LOCK):
+        st = acc_state_load()
+        for e in st.values():
+            if isinstance(e, dict) and e.get("inflight"):
+                e["inflight"] = [x for x in e["inflight"] if x.get("pid") != pid]
+        write_json(ACC_STATE, st)
+
+
+def free_slot(repo, slot, why, log=print):
+    """Kill the slot's `hx run` process tree (agent included) and release its slot file + account inflight."""
+    w = slot_state(repo, slot)
+    pid = w.get("pid")
+    if not pid or pid == os.getpid():
+        return
+    if pid_alive(pid, w.get("pstart")):
+        try:
+            own_group = WIN or os.getpgid(pid) == pid
+        except OSError:
+            own_group = False
+        if not own_group:
+            os.kill(pid, signal.SIGTERM)  # a pane's runner shares the shell's group: SIGTERM it alone (it stops its agent)
+        else:
+            kill_tree(types.SimpleNamespace(pid=pid, terminate=lambda: None, kill=lambda: None))
+    drop_inflight(pid)
+    if w.get("task"):
+        try:
+            hc_kill_agent(repo, w["task"])  # an interactive agent runs in its own terminal, not under the runner
+        except Exception:
+            pass
+    write_json(repo.workers / f"{slot}.json", {"status": "idle", "task": None, "ts": now()})
+    log(f"{slot}: stopped runner pid {pid} ({w.get('task')}) — {why}")
+
+
+def stop_task_runner(repo, tid, why):
+    """`hx retry/cancel/reject`: a run still going for the task would keep its slot and account forever."""
+    for p in sorted(repo.workers.glob("w*.json")):
+        w = read_json(p, {})
+        if w.get("task") == tid and w.get("status") in ("running", "cooldown"):
+            free_slot(repo, p.stem, why)
+
+
+def reap_stale_runners(repo, cfg, slots, log):
+    """A live runner whose task is no longer running on its slot (re-queued, failed, cancelled, merged, moved),
+    or that is far past task_timeout, is useless: kill it and free its slot + account."""
+    limit = duration_sec(cfg["task_timeout"]) + 900
+    for slot in slots:
+        w = slot_state(repo, slot)
+        tid = w.get("task")
+        if w.get("status") not in ("running", "cooldown") or not tid or not pid_alive(w.get("pid"), w.get("pstart")):
+            continue
+        t = read_json(repo.tpath(tid), {})
+        if t.get("status") != "running" or t.get("running_worker") != slot:
+            if now() - t.get("updated", 0) > 60:  # grace: a run that just finished is still notifying the leader
+                free_slot(repo, slot, f"{tid} is '{t.get('status')}'" + (
+                    f" on {t.get('running_worker')}" if t.get("running_worker") not in (None, slot) else ""), log)
+        elif now() - w.get("ts", now()) > limit:
+            free_slot(repo, slot, f"no progress for {int((now() - w['ts']) // 60)}m (task_timeout {cfg['task_timeout']})", log)
+            requeue(repo, tid, slot, "its run hung")
 
 
 def add_worktree(repo, t, cfg):
@@ -2458,7 +2583,8 @@ def cmd_dispatch(a):
             sess = read_json(repo.session, {})
             slots = [f"w{i}" for i in range(1, int(sess.get("slots") or cfg["workers"]) + 1)]
             for step in (lambda: sync_prs(repo, cfg), lambda: leader_watch(repo, cfg, log),
-                         lambda: deliver_leader(repo), lambda: reconcile(repo, slots, log)):
+                         lambda: deliver_leader(repo), lambda: reap_stale_runners(repo, cfg, slots, log),
+                         lambda: reconcile(repo, slots, log)):
                 try:
                     step()
                 except Exception as e:
@@ -2516,7 +2642,8 @@ def cmd_run(a):
             repo.save(cur)
         notify_leader(repo, cfg, f"{tid} FAILED — harness error: {str(e).splitlines()[0][:200]}")
     finally:
-        set_worker_state(repo, slot, status="idle", task=None)
+        if slot_state(repo, slot).get("pid") == os.getpid():  # not if the slot was freed and handed on meanwhile
+            set_worker_state(repo, slot, status="idle", task=None)
     t = repo.load(tid)
     print(f"\n{C['B']}{tid} → {fmt_status(t['status'])}{C['0']}  (this workspace closes when the task is merged)")
 
@@ -2889,6 +3016,7 @@ def cmd_reject(a):
         t["prefer_worker"] = last.get("worker")
         t.pop("error", None)
         repo.save(t)
+    stop_task_runner(repo, t["id"], "rejected")
     print(f"{C['y']}rejected {t['id']}{C['0']} → re-queued (round {len(t['feedback'])}, model {t.get('model') or t['tier']})")
 
 
@@ -2898,6 +3026,7 @@ def cmd_cancel(a):
         t = repo.load(a.id)
         t["status"] = "cancelled"
         repo.save(t)
+    stop_task_runner(repo, t["id"], "cancelled")
     if a.clean:
         remove_worktree(repo, t, delete_branch=True)
     print(f"cancelled {t['id']}")
@@ -2916,6 +3045,7 @@ def cmd_retry(a):
         t["requeued_at"] = now()
         t.pop("error", None)
         repo.save(t)
+    stop_task_runner(repo, t["id"], "retried")
     print(f"re-queued {t['id']}")
 
 
