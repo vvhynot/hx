@@ -60,7 +60,7 @@ export default class NewMenu extends View {
         run("tab.new", { name: agent.name, space: space?.id, argv: agent.run });
       })
       .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", { space: space?.id }), shortcut("tab.new")))
-      .child(this.row("browser", div().w(14).child("◎"), "Browser", () => {
+      .child(this.row("browser", image("mods/new-menu/chrome.svg").size(14), "Browser", () => {
         const mac = window()?.platform === "macos";
         exec(...(mac ? ["open", ["https://github.com"]] : ["cmd", ["/c", "start", "", "https://github.com"]])).catch(() => {});
       }, ""))
