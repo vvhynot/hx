@@ -101,5 +101,10 @@
     "*": 2
   },
   "reserve": {},
-  "review_backlog": 4
+  "review_backlog": 4,
+  "cache_janitor": {
+    "enabled": true,
+    "keep_hours": 6
+  },
+  "shared_cargo_target": false
 }

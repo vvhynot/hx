@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import uuid
 import sys
@@ -144,6 +145,11 @@ DEFAULT_CONFIG = {
     "prevent_sleep": True,
     # how often workers check GitHub for merged PRs (`hx sync` checks immediately)
     "pr_sync_sec": 300,
+    # delete build caches (target/, build/) in .hx/wt: finished worktrees go entirely; a review/failed task's
+    # cache goes after keep_hours (the next attempt rebuilds it). Never running/queued tasks or live runners.
+    "cache_janitor": {"enabled": True, "keep_hours": 6},
+    # point every worker's cargo at one <repo>/.hx/cargo-target (unless CARGO_TARGET_DIR is set)
+    "shared_cargo_target": False,
     # dotfiles symlinked from your real HOME into each account HOME so tools keep working
     "home_links": [".gitconfig", ".ssh", ".npmrc", ".nvm", ".cargo", ".rustup", ".pyenv",
                    ".bun", ".deno", ".config/git", ".gradle", ".m2", ".docker", ".zshrc"],
@@ -1769,7 +1775,7 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
         if res is not None:
             return res
     cmd = agent_cmd(cfg, model, prompt, wt)
-    env = account_env(cfg, account)
+    env = worker_env(cfg, repo, account_env(cfg, account))
     # Windows .cmd shims (npm's claude.CMD, codex.CMD) cut a multi-line argument at its first newline, so the
     # worker only saw the first line of its task. Those CLIs read the prompt from stdin instead.
     stdin_text = None
@@ -2009,7 +2015,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                 "--add-dir", str(wt), "-i", full]
     script = repo.dir / "agent" / f"{tid}-a{attempt_no}"
     script.parent.mkdir(parents=True, exist_ok=True)
-    launcher = _launcher_script(account_env(cfg, account), wt, agent_bin(cfg, kind), argv,
+    launcher = _launcher_script(worker_env(cfg, repo, account_env(cfg, account)), wt, agent_bin(cfg, kind), argv,
                                 script.with_suffix(".ps1" if WIN else ".sh"))
     # The app nests a terminal that has no window label (no herdr.space) under its parent agent in the Agents
     # list. Parent = the leader, so the worker shows up beneath it; --outlive-parent keeps the run going if the
@@ -2652,7 +2658,7 @@ def cmd_dispatch(a):
             slots = [f"w{i}" for i in range(1, int(sess.get("slots") or cfg["workers"]) + 1)]
             for step in (lambda: sync_prs(repo, cfg), lambda: leader_watch(repo, cfg, log),
                          lambda: deliver_leader(repo), lambda: reap_stale_runners(repo, cfg, slots, log),
-                         lambda: reconcile(repo, slots, log)):
+                         lambda: reconcile(repo, slots, log), lambda: janitor_tick(repo, cfg, log)):
                 try:
                     step()
                 except Exception as e:
@@ -2925,8 +2931,268 @@ def remove_worktree(repo, t, delete_branch):
     wt = repo.wt / t["id"]
     if wt.exists():
         git(repo.root, "worktree", "remove", "--force", str(wt), check=False)
+        # git leaves the dir behind when a file is held open or a path is too long (Rust target/ on Windows):
+        # delete what's left; if it's still held, the cache janitor retries it later
+        if wt.exists() and not rm_tree(wt):
+            print(f"{C['y']}{wt} is still in use — the cache janitor removes it later{C['0']}")
+        git(repo.root, "worktree", "prune", check=False)
     if delete_branch:
         git(repo.root, "branch", "-D", t["branch"], check=False)
+
+
+# ───────────────────────────── build-cache janitor ─────────────────────────────
+# Each task worktree builds its own target/ (Rust) or build/ (CMake) — gigabytes each. Nothing else deletes them.
+
+BUILD_DIRS = ("target", "build")
+BUILD_MARKERS = ("CACHEDIR.TAG", ".rustc_info.json", "CMakeCache.txt", "build.ninja")
+NEVER_TOUCH = ("running", "queued", "backlog", "blocked")
+_JANITOR = {"last": 0.0, "thread": None}
+
+
+def _lp(p):
+    """Windows long-path form, so deep target/ trees (> 260 chars) can be listed and deleted."""
+    p = os.path.abspath(str(p))
+    if not WIN or p.startswith(("\\\\?\\", "//?/")):
+        return p
+    p = p.replace("/", "\\")  # the \\?\ prefix turns off "/" normalisation (mingw Python's abspath gives "/")
+    return "\\\\?\\UNC\\" + p[2:] if p.startswith("\\\\") else "\\\\?\\" + p
+
+
+def _is_link(entry):
+    """Symlink or Windows junction: delete the link itself, never descend into what it points at."""
+    try:
+        if entry.is_symlink():
+            return True
+        return WIN and bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def tree_size(path):
+    total = 0
+    try:
+        it = list(os.scandir(_lp(path)))
+    except OSError:
+        return 0
+    for e in it:
+        try:
+            if _is_link(e):
+                continue
+            if e.is_dir(follow_symlinks=False):
+                total += tree_size(e.path)
+            else:
+                total += e.stat(follow_symlinks=False).st_size
+        except OSError:
+            pass
+    return total
+
+
+def _rm_entries(p):
+    try:
+        entries = list(os.scandir(p))
+    except FileNotFoundError:
+        return
+    except OSError:
+        entries = []
+    for e in entries:
+        try:
+            if _is_link(e):
+                try:
+                    os.unlink(e.path)
+                except OSError:
+                    os.rmdir(e.path)  # a directory junction / dir symlink
+            elif e.is_dir(follow_symlinks=False):
+                _rm_entries(e.path)
+            else:
+                try:
+                    os.unlink(e.path)
+                except PermissionError:
+                    os.chmod(e.path, stat.S_IWRITE)  # read-only files (git objects, cargo outputs) on Windows
+                    os.unlink(e.path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(p)
+    except PermissionError:
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            os.rmdir(p)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def rm_tree(path, tries=3):
+    """Delete a directory tree (read-only files, long paths, junctions not followed). False if anything is left,
+    e.g. a file held open by a running process — the caller tries again later."""
+    p = _lp(path)
+    for i in range(tries):
+        _rm_entries(p)
+        if not os.path.lexists(p):
+            return True
+        if i + 1 < tries:
+            time.sleep(1 + i)
+    return False
+
+
+def fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+    return f"{n} B"
+
+
+def git_worktree_paths(repo):
+    r = git(repo.root, "worktree", "list", "--porcelain", check=False)
+    return {os.path.normcase(os.path.abspath(line[9:].strip())) for line in (r.stdout or "").splitlines()
+            if line.startswith("worktree ")}
+
+
+def task_runner_alive(repo, tid):
+    """A live `hx run` for this task: any slot file naming it whose pid (with its start time) is still alive."""
+    for p in repo.workers.glob("w*.json"):
+        w = read_json(p, {})
+        if w.get("task") == tid and pid_alive(w.get("pid"), w.get("pstart")):
+            return True
+    return False
+
+
+def build_caches(repo, wt, depth=3):
+    """target/ and build/ dirs up to `depth` levels into the worktree that are build output: they carry a
+    build-tool marker (CACHEDIR.TAG, CMakeCache.txt, …) or git ignores them. Sources are never listed."""
+    out = []
+
+    def ignored(d):
+        rel = os.path.relpath(str(d), str(wt))
+        where = wt if (wt / ".git").exists() else repo.root
+        return git(where, "check-ignore", "-q", rel, check=False).returncode == 0
+
+    def walk(d, level):
+        try:
+            entries = list(os.scandir(_lp(d)))
+        except OSError:
+            return
+        for e in entries:
+            if e.name in (".git", "node_modules", ".hx") or _is_link(e) or not e.is_dir(follow_symlinks=False):
+                continue
+            sub = d / e.name
+            if e.name in BUILD_DIRS:
+                if any(os.path.lexists(_lp(sub / m)) for m in BUILD_MARKERS) or ignored(sub):
+                    out.append(sub)
+                continue
+            if level < depth:
+                walk(sub, level + 1)
+
+    walk(wt, 1)
+    return out
+
+
+def janitor_plan(repo, cfg, force_age=False):
+    """[(tid, kind, path, reason)] — kind 'worktree' (remove the whole worktree) or 'cache' (a build dir)."""
+    jc = cfg.get("cache_janitor") or {}
+    keep = float(jc.get("keep_hours", 6)) * 3600
+    if not repo.wt.is_dir():
+        return []
+    registered = git_worktree_paths(repo)
+    plan = []
+    for d in sorted(repo.wt.iterdir()):
+        if not d.is_dir() or d.is_symlink():
+            continue
+        tid = d.name
+        t = read_json(repo.tpath(tid)) if re.fullmatch(r"T-\d+", tid) else None
+        st = (t or {}).get("status")
+        if st in NEVER_TOUCH or task_runner_alive(repo, tid):
+            continue
+        reg = os.path.normcase(os.path.abspath(str(d))) in registered
+        if st in DONE:
+            dirty = st != "merged" and reg and git(d, "status", "--porcelain", check=False).stdout.strip()
+            if not t.get("keep_worktree") and not dirty:
+                plan.append((tid, "worktree", d, st))
+                continue
+            why = f"{st}, worktree kept ({'uncommitted changes' if dirty else '--keep'})"
+        elif st in ("review", "failed", "pr"):
+            age = now() - float(t.get("updated") or 0)
+            if age < keep and not force_age:
+                continue
+            why = f"{st} {age / 3600:.0f}h ago"
+        elif t is None and not reg:
+            why = "no task, not a registered worktree"
+        else:
+            continue
+        plan += [(tid, "cache", c, why) for c in build_caches(repo, d)]
+    return plan
+
+
+def janitor(repo, cfg, dry_run=False, log=print):
+    """Delete build caches / finished worktrees in .hx/wt (see janitor_plan). Returns bytes freed (or freeable)."""
+    freed, removed_wt = 0, False
+    for tid, kind, path, why in janitor_plan(repo, cfg):
+        # re-check right before deleting: the task may have been retried / picked up since the plan was made
+        t = read_json(repo.tpath(tid)) or {}
+        if t.get("status") in NEVER_TOUCH or task_runner_alive(repo, tid):
+            continue
+        if Path(os.path.commonpath([str(path), str(repo.wt)])) != repo.wt or Path(path) == repo.wt:
+            continue  # never outside .hx/wt
+        size = tree_size(path)
+        what = f"{tid} {'worktree' if kind == 'worktree' else os.path.relpath(str(path), str(repo.wt / tid))}"
+        if dry_run:
+            log(f"gc: would remove {what} ({fmt_size(size)}) — {why}")
+            freed += size
+            continue
+        if kind == "worktree":
+            git(repo.root, "worktree", "remove", "--force", str(path), check=False)
+            removed_wt = True
+        ok = not os.path.lexists(_lp(path)) or rm_tree(path)
+        left = tree_size(path) if not ok else 0
+        freed += size - left
+        log(f"gc: removed {what} ({fmt_size(size - left)} freed) — {why}"
+            + ("" if ok else f"; {fmt_size(left)} still in use, retrying next round"))
+    if removed_wt:
+        git(repo.root, "worktree", "prune", check=False)
+    return freed
+
+
+def janitor_tick(repo, cfg, log, every=600):
+    """Dispatcher step: start the janitor in a background thread at most every 10 minutes."""
+    jc = cfg.get("cache_janitor") or {}
+    if not jc.get("enabled", True):
+        return
+    th = _JANITOR["thread"]
+    if th and th.is_alive():
+        return
+    if not _JANITOR["last"]:
+        _JANITOR["last"] = now()  # first round 10 minutes after the dispatcher starts
+        return
+    if now() - _JANITOR["last"] < every:
+        return
+    _JANITOR["last"] = now()
+
+    def work():
+        try:
+            n = janitor(repo, cfg, log=log)
+            if n:
+                log(f"gc: freed {fmt_size(n)}")
+        except Exception as e:
+            log(f"gc warning: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
+
+    _JANITOR["thread"] = threading.Thread(target=work, name="hx-janitor", daemon=True)
+    _JANITOR["thread"].start()
+
+
+def cmd_gc(a):
+    cfg = load_config()
+    repo = find_repo(a.repo)
+    n = janitor(repo, cfg, dry_run=a.dry_run)
+    print(f"{'would free' if a.dry_run else 'freed'} {fmt_size(n)}")
+
+
+def worker_env(cfg, repo, env):
+    """Optional: one cargo target dir per repo shared by all task worktrees (config shared_cargo_target)."""
+    if cfg.get("shared_cargo_target") and not env.get("CARGO_TARGET_DIR"):
+        env["CARGO_TARGET_DIR"] = str(repo.dir / "cargo-target")
+    return env
 
 
 def cmd_approve(a):
@@ -3031,6 +3297,8 @@ def approve_solo(a, cfg, repo):
         t["merge_commit"] = git(repo.root, "rev-parse", "HEAD").stdout.strip()
         if a.partial:
             t["partial"] = True
+        if a.keep:
+            t["keep_worktree"] = True  # the cache janitor leaves it (only its build caches go)
         repo.save(t)
         if not a.keep:
             remove_worktree(repo, t, delete_branch=True)
@@ -4928,6 +5196,8 @@ def main():
     p.add_argument("ids", nargs="*")
     p.add_argument("--any", action="store_true", help="return when any one is done / any review is ready")
     p.add_argument("--timeout", type=int, default=0, help="seconds")
+    p = add("gc", cmd_gc, "delete build caches / finished worktrees in .hx/wt (the dispatcher does it every 10m)")
+    p.add_argument("--dry-run", action="store_true", help="only list what would be removed, with sizes")
     add("status", cmd_status, "workers, tasks and accounts overview", aliases=["st"])
 
     argv = sys.argv[1:]

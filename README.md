@@ -179,6 +179,8 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Hydrogen�
 - 잠자기 방지: 배정기가 떠 있는 동안 맥이 잠들지 않음 (`caffeinate`). 끄려면 `"prevent_sleep": false`.
 - 리더에게 가는 `[hx]` 알림: 리더가 승인 대화상자에 멈춰 있으면 `.hx/leader_queue.json`에 쌓였다가 풀리면 전달된다.
 - 리더 폴백 (`leader_agent: "agy"`일 때): 리더 계정의 Gemini 쿼터(5시간 또는 주간)가 바닥나면 배정기가 리더 창의 리더를 `leader_fallback`의 Claude 리더(기본 acc1 · claude-opus-5-5)로 바꿔 띄우고, 쿼터가 리셋되거나 두 창 모두 `resume_below_pct`(90%) 아래로 내려가면 Gemini 리더로 되돌린다(최소 10분 간격). 상태는 `.hx/leader_mode.json`, 확인은 `hx leader-mode`, 강제 전환은 `hx leader --mode fallback|primary` (`--mode auto`까지 유지). 전환 순간 리더가 하던 턴은 끊긴다.
+- 빌드 캐시 정리 (`cache_janitor`, 기본 켜짐): 배정기가 10분마다 백그라운드에서 `.hx/wt`를 정리한다. 머지·취소된 태스크의 워크트리는 통째로 지우고(취소인데 커밋 안 된 변경이 있으면 워크트리는 두고 캐시만), `review`/`failed`/`pr`로 `keep_hours`(6시간) 넘게 지난 태스크와 git에 등록되지 않은 디렉터리는 빌드 출력(`target/`, `build/`)만 지운다. running/queued/backlog 태스크와 러너가 살아 있는 워크트리는 건드리지 않는다. 바로 확인/실행: `hx gc --dry-run` / `hx gc`. 끄려면 `"cache_janitor": {"enabled": false}`.
+- `"shared_cargo_target": true`면 워커들의 cargo가 저장소당 하나인 `.hx/cargo-target`을 같이 쓴다(`CARGO_TARGET_DIR`가 이미 있으면 그대로). 디스크는 아끼지만 동시 빌드가 잠금으로 줄을 서므로 기본은 꺼짐.
 - herdr 세션: 기본 세션을 쓴다. 따로 쓰려면 `"herdr_session": "hx"` → 보기는 `herdr --session hx`.
 
 ## 11. 여러 컴퓨터 (`--on`)
