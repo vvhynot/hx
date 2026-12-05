@@ -14,6 +14,16 @@ const rel = (p) => {
 
 const EVERY = 10000;
 
+// VNC Connect: reaches the other computer over Tailscale (both machines are on the same tailnet).
+// On a Mac, Screen Sharing handles vnc:// links; on Windows a viewer is started (TightVNC) or the vnc:// handler.
+const VNC = { win4090: "100.70.129.23", mac: "100.103.236.9" };
+function vncConnect() {
+  const mac = window()?.platform === "macos";
+  if (mac) return exec("open", [`vnc://${VNC.win4090}`]).catch(() => {});
+  // Windows: start the TightVNC viewer directly (no shell, so no quoting trouble)
+  return exec("C:/Program Files/TightVNC/tvnviewer.exe", [VNC.mac, "-scale=auto"]).catch(() => exec("explorer.exe", [`vnc://${VNC.mac}`]).catch(() => {}));
+}
+
 export default class HxScreens extends View {
   init(_props, cx) {
     this.shots = [];
@@ -70,12 +80,18 @@ export default class HxScreens extends View {
             : s.error ?? "No screenshot"));
     return v_flex().size_full().min_h(0)
       .child(h_flex().h(36).px(14).flex_none().items_center().gap(8)
-        .child(div().text_size(11).font_semibold().text_color(t.dim).child(this.shots.length === 1 ? `Screens · ${this.shots[0].name}` : "Screens"))
+        .child(div().text_size(11).font_semibold().text_color(t.dim).child("Screens"))
         .child(div().flex_1())
         .child(refresh))
       .child(v_flex().id("hx-screens-list").flex_1().min_h(0).px(14).pb(10).gap(8)
         .children(this.shots.map(tile))
         .when(!this.shots.length && this.busy, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Taking screenshots…")))
-        .when(Boolean(this.err), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.err))));
+        .when(Boolean(this.err), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.err))))
+      .child(h_flex().flex_none().px(14).pb(12).child(
+        h_flex().id("vnc-connect").w_full().h(30).items_center().justify_center().rounded(6).gap(6)
+          .bg(t.hover).text_size(12).font_semibold().text_color(t.foreground)
+          .cursor_pointer().hover((st) => st.bg(t.border))
+          .on_click(() => { vncConnect(); })
+          .child("VNC Connect")));
   }
 }
