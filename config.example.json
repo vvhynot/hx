@@ -106,5 +106,6 @@
     "enabled": true,
     "keep_hours": 6
   },
+  "close_task_terminals": true,
   "shared_cargo_target": false
 }

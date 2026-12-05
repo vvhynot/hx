@@ -148,6 +148,9 @@ DEFAULT_CONFIG = {
     # delete build caches (target/, build/) in .hx/wt: finished worktrees go entirely; a review/failed task's
     # cache goes after keep_hours (the next attempt rebuilds it). Never running/queued tasks or live runners.
     "cache_janitor": {"enabled": True, "keep_hours": 6},
+    # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
+    # the dispatcher also sweeps leftovers every 10 minutes
+    "close_task_terminals": True,
     # point every worker's cargo at one <repo>/.hx/cargo-target (unless CARGO_TARGET_DIR is set)
     "shared_cargo_target": False,
     # dotfiles symlinked from your real HOME into each account HOME so tools keep working
@@ -659,6 +662,77 @@ def hc_kill_agent(repo, tid):
     t = hc_term(hc_name(repo, f"{tid.lower()}-agy"))
     if t and t.get("state") == "live" and (t.get("labels") or {}).get("hx.repo") == hc_rid(repo):
         hc_kill(t["address"])
+
+
+def hc_task_terminals(repo, terms=None):
+    """[(address, name, task id)] of this repo's task terminals (`<repo>-t-003`, `<repo>-t-003-agy`, also the
+    `<repo>-<rid4>-t-003` form), whatever their state. A terminal labelled for another repo is not ours."""
+    slug = re.sub(r"[^a-z0-9_-]+", "-", repo.root.name.lower()).strip("-")[:18] or "repo"
+    rid = hc_rid(repo)
+    pat = re.compile(rf"^{re.escape(slug)}(?:-{rid[:4]})?-(t-\d+)(?:-agy)?$")
+    found = []
+    for t in (hc_terminals() if terms is None else terms):
+        m = pat.match(str(t.get("name") or ""))
+        if not m or not t.get("address"):
+            continue
+        labels = t.get("labels")
+        if labels is None:
+            labels = (hc_term(t["address"]) or {}).get("labels") or {}
+        if labels.get("hx.repo") not in (None, rid) or labels.get("hx.role") == "leader":
+            continue
+        found.append((t["address"], t["name"], m.group(1).upper()))
+    return found
+
+
+def task_runner_alive(repo, tid):
+    """A worker slot still has a live `hx run` for the task."""
+    for p in repo.workers.glob("w*.json"):
+        w = read_json(p, {})
+        if w.get("task") == tid and pid_alive(w.get("pid"), w.get("pstart")):
+            return True
+    return False
+
+
+def hc_close_task_terminals(repo, tid=None, terms=None, log=None, unknown=False):
+    """Close (hc kill + hc rm) the worker/agent terminals of finished tasks so their tabs go away.
+    tid: only that task's terminals; else every task terminal of the repo. Only tasks that are merged/
+    cancelled/closed (or, with unknown=True, have no task file) — never one with a live runner, never the leader."""
+    cfg = load_config()
+    if not cfg.get("close_task_terminals", True) or not hc_bin():
+        return []
+    leader = read_json(repo.session, {}).get("leader_pane")
+    closed = []
+    try:
+        found = hc_task_terminals(repo, terms)
+    except Exception:
+        return []
+    for addr, name, t_id in found:
+        if tid and t_id != tid.upper():
+            continue
+        if addr == leader or str(leader or "").endswith("/" + addr):
+            continue
+        p = repo.tpath(t_id)
+        st = read_json(p, {}).get("status") if p.exists() else None
+        if st not in DONE and not (unknown and st is None):
+            continue
+        if task_runner_alive(repo, t_id):
+            continue
+        try:
+            hc_kill(addr)
+            closed.append(name)
+        except Exception:
+            pass
+    if closed and log:
+        log(f"closed {len(closed)} finished task terminal(s): {', '.join(closed)}")
+    return closed
+
+
+def finish_task_terminals(repo, tid):
+    """A task just became merged/cancelled/closed: its worker + agent terminals are no longer needed."""
+    try:
+        hc_close_task_terminals(repo, tid)
+    except Exception:
+        pass
 
 
 def hc_find_leader(repo):
@@ -2658,7 +2732,8 @@ def cmd_dispatch(a):
             slots = [f"w{i}" for i in range(1, int(sess.get("slots") or cfg["workers"]) + 1)]
             for step in (lambda: sync_prs(repo, cfg), lambda: leader_watch(repo, cfg, log),
                          lambda: deliver_leader(repo), lambda: reap_stale_runners(repo, cfg, slots, log),
-                         lambda: reconcile(repo, slots, log), lambda: janitor_tick(repo, cfg, log)):
+                         lambda: reconcile(repo, slots, log), lambda: janitor_tick(repo, cfg, log),
+                         lambda: term_sweep_tick(repo, cfg, log)):
                 try:
                     step()
                 except Exception as e:
@@ -2928,6 +3003,7 @@ def cmd_log(a):
 
 def remove_worktree(repo, t, delete_branch):
     close_task_ws(repo, t["id"])  # its herdr sub-workspace first, so nothing sits in a vanished directory
+    finish_task_terminals(repo, t["id"])  # leftover worker/agent terminals (only if the task is finished)
     wt = repo.wt / t["id"]
     if wt.exists():
         git(repo.root, "worktree", "remove", "--force", str(wt), check=False)
@@ -3181,6 +3257,23 @@ def janitor_tick(repo, cfg, log, every=600):
     _JANITOR["thread"].start()
 
 
+_TERM_SWEEP = {"last": 0.0}
+
+
+def term_sweep_tick(repo, cfg, log, every=600):
+    """Dispatcher step, every 10 minutes: close task terminals (`<repo>-t-NNN`, `-agy`) whose task is
+    merged/cancelled/closed or gone — leftovers of runs that ended without hx closing them."""
+    if not cfg.get("close_task_terminals", True) or not hc_bin():
+        return
+    if not _TERM_SWEEP["last"]:
+        _TERM_SWEEP["last"] = now()  # first round 10 minutes after the dispatcher starts
+        return
+    if now() - _TERM_SWEEP["last"] < every:
+        return
+    _TERM_SWEEP["last"] = now()
+    hc_close_task_terminals(repo, log=log, unknown=True)
+
+
 def cmd_gc(a):
     cfg = load_config()
     repo = find_repo(a.repo)
@@ -3302,6 +3395,7 @@ def approve_solo(a, cfg, repo):
         repo.save(t)
         if not a.keep:
             remove_worktree(repo, t, delete_branch=True)
+    finish_task_terminals(repo, t["id"])
     print(f"{C['g']}merged {t['id']}{C['0']} into {t['base']} ({t['merge_commit'][:9]})")
     if cfg.get("auto_push") and not a.no_push:
         remote = cfg.get("push_remote", "origin")
@@ -3365,6 +3459,7 @@ def cmd_cancel(a):
     stop_task_runner(repo, t["id"], "cancelled")
     if a.clean:
         remove_worktree(repo, t, delete_branch=True)
+    finish_task_terminals(repo, t["id"])
     print(f"cancelled {t['id']}")
 
 
