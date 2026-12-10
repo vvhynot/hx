@@ -461,6 +461,19 @@ def send_to_pane(pane, text):
     return res is not None
 
 
+def pane_agent_status(pane):
+    """The agent state herdr / hc report for a pane: idle, working, blocked, done, unknown — or None when no
+    state is reported (no agent recognised there, or a backend without state detection)."""
+    if is_hc(pane):
+        t = hc_live().get(pane) or {}
+        return t.get("status")
+    res, _ = herdr("agent", "get", pane)
+    if not isinstance(res, dict):
+        return None
+    info = res.get("agent") if isinstance(res.get("agent"), dict) else res
+    return info.get("status")
+
+
 
 # ───────────────────────── herdr app (herdr-core `hc` + `herdr-app`) ─────────────────────────
 # The desktop app keeps terminals in herdr-core (`hc`) and shows them through `herdr-app`. A terminal started
@@ -498,9 +511,12 @@ def app_bin():
 def _tool_json(binary, args, timeout):
     if not binary:
         return None, "not installed"
+    # hc tags text sent from inside an hc terminal as `<hc from="tN">…</hc>` (HC_TERMINAL_ID). hx is not a person
+    # in a terminal: a tagged shell line fails, and a tagged leader message reads as another terminal talking
+    env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
     try:
         r = subprocess.run([binary, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           stdin=subprocess.DEVNULL, timeout=timeout, creationflags=NO_WINDOW)
+                           stdin=subprocess.DEVNULL, timeout=timeout, creationflags=NO_WINDOW, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, str(e)
     try:
@@ -1817,9 +1833,15 @@ def notify_leader(repo, cfg, msg):
         deliver_leader(repo, f"[hx] {msg}")
 
 
+LEADER_UNKNOWN_HOLD = 300  # seconds queued messages wait on an "unknown" leader state before being sent anyway
+
+
 def deliver_leader(repo, msg=None, first=False):
-    """Send queued [hx] messages to the leader. While the leader waits at an approval dialog they stay
-    queued; idle workers retry every poll. first: put msg ahead of what is already queued."""
+    """Send queued [hx] messages to the leader, only between its turns. Submitting into a running turn
+    interrupts it — Claude Code then reports the in-flight tool call as rejected by the user ("[Request
+    interrupted by user]") although the command keeps running, and the leader stops. So while the leader is
+    working (or waits at an approval dialog) messages stay queued; the dispatcher and idle workers retry every
+    poll, and the queued [hx] notices go out as one message once the leader is idle. first: put msg ahead."""
     qpath = repo.dir / "leader_queue.json"
     if msg is None and not qpath.exists():
         return
@@ -1828,12 +1850,33 @@ def deliver_leader(repo, msg=None, first=False):
         q = read_json(qpath, [])
         if msg:
             q.insert(0, msg) if first else q.append(msg)
-        while q and pane and send_to_pane(pane, q[0]):
-            q.pop(0)
+        since = repo.dir / "leader_queue.since"
+        if q and not since.exists():
+            since.write_text(str(now()))
+        while q and pane:
+            status = pane_agent_status(pane)
+            try:
+                waited = now() - float(since.read_text().strip() or 0)
+            except (OSError, ValueError):
+                waited = 0
+            if not (status in ("idle", "done", None) or (status == "unknown" and waited > LEADER_UNKNOWN_HOLD)):
+                break
+            # [hx] notices are batched into one message; anything else (goal, fallback briefing) goes on its own
+            n = 1 if not q[0].startswith("[hx]") else \
+                next((i for i, m in enumerate(q) if not m.startswith("[hx]")), len(q))
+            text = q[0] if n == 1 else \
+                "[hx] notifications (queued while you worked; not from the user):\n" + "\n".join(q[:n])
+            if not send_to_pane(pane, text):
+                break
+            del q[:n]
+            since.write_text(str(now()))
+            if q:  # the agent is working on what was just sent: the rest waits for the next idle poll
+                break
         if q and pane:
             write_json(qpath, q[-50:])
-        elif qpath.exists():
-            qpath.unlink()
+        else:
+            qpath.unlink(missing_ok=True)
+            since.unlink(missing_ok=True)
 
 
 def duration_sec(s):
@@ -2954,7 +2997,17 @@ def cmd_show(a):
     if t.get("issue_url"):
         print(f"issue: {t['issue_url']}" + (f"  (epic #{t['epic']})" if t.get("epic") else ""))
     if t.get("pr_url"):
-        print(f"PR: {t['pr_url']}")
+        live = pr_state(repo, t["pr"]) if t["status"] == "pr" and t.get("pr") and shutil.which("gh") else None
+        print(f"PR: {t['pr_url']}" + (f"  (GitHub: {live.lower()})" if live else ""))
+    ap = t.get("approve") or {}
+    if ap:
+        # approve progress: tells a completed approve from one cut off midway (re-running `hx approve` resumes it)
+        steps = [f"started {ap['started']}" if ap.get("started") else None,
+                 f"pushed {ap['pushed']}" if ap.get("pushed") else ("not pushed" if ap.get("started") else None),
+                 f"PR #{ap['pr']} opened" if ap.get("pr") else ("no PR yet" if ap.get("started") else None),
+                 f"merge: {ap['merge']}" if ap.get("merge") else None,
+                 f"error: {ap['error']}" if ap.get("error") else None]
+        print("approve: " + " · ".join(s for s in steps if s))
     if t.get("depends_on"):
         print(f"depends on: {', '.join(t['depends_on'])}")
     if t.get("diffstat"):
@@ -3296,30 +3349,115 @@ def cmd_approve(a):
     return approve_solo(a, cfg, repo)
 
 
+def pr_for_branch(repo, branch):
+    """The PR GitHub has for this head branch ({number, url, state}) — an open one first, else the latest merged.
+    Lets approve pick up a PR an interrupted earlier run opened but never recorded."""
+    r = gh(repo, "pr", "list", "--head", branch, "--state", "all", "--json", "number,url,state",
+           "--limit", "10", check=False)
+    try:
+        prs = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except ValueError:
+        return None
+    for want in ("OPEN", "MERGED"):
+        hit = [p for p in prs if p.get("state") == want]
+        if hit:
+            return max(hit, key=lambda p: p.get("number", 0))
+    return None
+
+
+def pr_state(repo, num):
+    r = gh(repo, "pr", "view", str(num), "--json", "state", check=False)
+    try:
+        return json.loads(r.stdout)["state"] if r.returncode == 0 else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def approve_step(repo, tid, **kw):
+    """Record approve progress on the task (shown by `hx show`), so a run cut off midway can be told apart."""
+    with flock(repo.lock):
+        t = repo.load(tid)
+        t.setdefault("approve", {}).update(kw)
+        repo.save(t)
+
+
+def approve_merge(a, cfg, repo, tid, num):
+    """auto_merge step of a team approve (also what a repeated approve resumes at)."""
+    if not cfg.get("auto_merge") or a.no_merge:
+        approve_step(repo, tid, merge="off")
+        print("the task is done from hx's side; dependents unblock when the PR is merged (hx sync).")
+        return
+    # the leader reviewed it: merge now. A failure (conflict, required checks/reviews) leaves the PR open.
+    mr = gh(repo, "pr", "merge", str(num), "--squash", check=False)
+    if mr.returncode == 0 or pr_state(repo, num) == "MERGED":
+        approve_step(repo, tid, merge="merged", merged_at=ts())
+        sync_prs(repo, cfg, force=True)
+        print(f"{C['g']}PR #{num} merged{C['0']} (auto_merge) — dependents are unblocked.")
+        return
+    why = (mr.stdout or "").strip()[-400:]
+    approve_step(repo, tid, merge=f"failed: {why.splitlines()[-1] if why else 'unknown'}"[:300])
+    print(f"{C['y']}auto_merge failed — the PR stays open for a manual merge:{C['0']}\n{why}")
+    print("the task is done from hx's side; dependents unblock when the PR is merged (hx sync).")
+
+
 def approve_team(a, cfg, repo):
-    """Leader approved → push the task branch and open (or update) a PR that closes the issue."""
+    """Leader approved → push the task branch, open (or update) a PR that closes the issue, auto-merge it.
+    Idempotent: re-running after an interrupted approve picks up where it stopped (an already-opened PR is
+    adopted, an already-merged one is just recorded) instead of failing or opening a second PR."""
     require_gh(repo, "team mode (PRs) — or switch with `hx mode solo`")
     remote = cfg.get("push_remote", "origin")
     with flock(repo.lock):
         t = repo.load(a.id)
-        if t["status"] != "review" and not a.force:
-            die(f"{t['id']} is '{t['status']}', not 'review' (use --force)")
-        base_ref = t.get("base_ref") or t["base"]
-        if git(repo.root, "rev-list", "--count", f"{base_ref}..{t['branch']}").stdout.strip() == "0":
-            die(f"{t['id']} has no commits — reject or cancel it instead")
+    if t["status"] == "merged":
+        print(f"{C['g']}{t['id']} is already merged{C['0']}" + (f" (PR #{t['pr']}" + (f" {t['pr_url']}" if t.get("pr_url") else "") + ")"
+                                                               if t.get("pr") else "") + " — nothing to do.")
+        return
+    if t["status"] == "pr" and t.get("pr") and not a.force:
+        # approved before (maybe by a run that was cut off): finish the merge step, don't push / comment again
+        state = pr_state(repo, t["pr"])
+        print(f"{t['id']} already has PR #{t['pr']} ({(state or 'state unknown').lower()}) → {t.get('pr_url')}")
+        if state == "MERGED":
+            approve_step(repo, t["id"], merge="merged")
+            sync_prs(repo, cfg, force=True)
+            print(f"{C['g']}PR #{t['pr']} is merged{C['0']} — task marked merged.")
+        elif state == "OPEN":
+            approve_merge(a, cfg, repo, t["id"], t["pr"])
+        elif state == "CLOSED":
+            die(f"PR #{t['pr']} was closed without merging — reopen it or use --force to push and open a new one")
+        return
+    if t["status"] != "review" and not a.force:
+        die(f"{t['id']} is '{t['status']}', not 'review' (use --force)")
+    existing = None if t.get("pr") else pr_for_branch(repo, t["branch"])
+    if existing and existing.get("state") == "MERGED":
+        with flock(repo.lock):
+            t = repo.load(t["id"])
+            t["status"], t["pr"], t["pr_url"] = "pr", existing["number"], existing.get("url")
+            t.setdefault("approve", {}).update(pr=existing["number"], merge="merged")
+            repo.save(t)
+        sync_prs(repo, cfg, force=True)
+        print(f"{C['g']}PR #{existing['number']} for {t['id']} was already merged{C['0']} (an earlier approve) "
+              f"— task marked merged.")
+        return
+    base_ref = t.get("base_ref") or t["base"]
+    if git(repo.root, "rev-list", "--count", f"{base_ref}..{t['branch']}").stdout.strip() == "0":
+        die(f"{t['id']} has no commits — reject or cancel it instead")
+    approve_step(repo, t["id"], started=ts(), pushed=None, merge=None)
     r = git(repo.root, "push", "-u", remote, t["branch"], check=False)
     if r.returncode != 0:
         r = git(repo.root, "push", "--force-with-lease", "-u", remote, t["branch"], check=False)
         if r.returncode != 0:
+            approve_step(repo, t["id"], merge=None, error="push failed")
             die(f"push failed:\n{r.stdout}")
+    approve_step(repo, t["id"], pushed=ts(), error=None)
     last = (t.get("attempts") or [{}])[-1]
     rounds = len(t.get("feedback") or [])
-    if t.get("pr"):
-        gh(repo, "pr", "comment", str(t["pr"]), "--body",
+    if t.get("pr") or existing:
+        num = t.get("pr") or existing["number"]
+        url = t.get("pr_url") or (existing or {}).get("url")
+        gh(repo, "pr", "comment", str(num), "--body",
            f"Updated after review round {rounds} ({last.get('worker')} · {last.get('model')}). "
            f"Approved again by hx leader.", check=False)
-        num, url = t["pr"], t.get("pr_url")
-        verb = "updated"
+        verb = "updated" if t.get("pr") else "found (opened by an earlier approve) and updated"
     else:
         report = (last.get("report") or "").strip()[-4000:]
         kw = "Part of" if a.partial else "Closes"  # --partial: the issue stays open
@@ -3333,26 +3471,24 @@ def approve_team(a, cfg, repo):
                 "--title", f"{t['title']}" + (f" (#{t['issue']})" if t.get("issue") else ""),
                 "--body", body, check=False)
         if rr.returncode != 0:
-            die(f"gh pr create failed:\n{rr.stdout}")
-        num, url = gh_number(rr.stdout, "pull")
+            existing = pr_for_branch(repo, t["branch"])  # e.g. "a pull request already exists"
+            if not existing or existing.get("state") != "OPEN":
+                approve_step(repo, t["id"], error="gh pr create failed")
+                die(f"gh pr create failed:\n{rr.stdout}")
+            num, url = existing["number"], existing.get("url")
+        else:
+            num, url = gh_number(rr.stdout, "pull")
         verb = "opened"
     with flock(repo.lock):
         t = repo.load(t["id"])
         t["status"] = "pr"
         t["pr"], t["pr_url"] = num, url
+        t.setdefault("approve", {}).update(pr=num, pr_at=ts())
         if a.partial:
             t["partial"] = True
         repo.save(t)
     print(f"{C['g']}PR #{num} {verb}{C['0']} for {t['id']} → {url}")
-    if cfg.get("auto_merge") and not a.no_merge:
-        # the leader reviewed it: merge now. A failure (conflict, required checks/reviews) leaves the PR open.
-        mr = gh(repo, "pr", "merge", str(num), "--squash", check=False)
-        if mr.returncode == 0:
-            sync_prs(repo, cfg, force=True)
-            print(f"{C['g']}PR #{num} merged{C['0']} (auto_merge) — dependents are unblocked.")
-            return
-        print(f"{C['y']}auto_merge failed — the PR stays open for a manual merge:{C['0']}\n{(mr.stdout or '').strip()[-400:]}")
-    print("the task is done from hx's side; dependents unblock when the PR is merged (hx sync).")
+    approve_merge(a, cfg, repo, t["id"], num)
 
 
 def approve_solo(a, cfg, repo):
@@ -4538,10 +4674,14 @@ def pane_keys(pane, *keys):
 
 
 def stop_leader(pane, wait=12):
-    """End the agent in the leader pane; the pane / terminal itself stays (its shell remains). ctrl+c twice, the
-    way run_agent_interactive ends agy, then ctrl+d; True once no leader agent runs there."""
-    for keys in (("ctrl+c",), ("ctrl+c",), ("ctrl+d",), ("ctrl+c",)):
-        pane_keys(pane, *keys)
+    """End the agent in the leader pane; the pane / terminal itself stays (its shell remains). Claude Code and agy
+    exit only on a SECOND ctrl+c / ctrl+d pressed within about a second ("Press Ctrl-C again to exit"), so each
+    pair is sent back to back (esc first clears a half-typed prompt or an open menu); True once no leader agent
+    runs there."""
+    for keys in (("esc", "ctrl+c", "ctrl+c"), ("ctrl+d", "ctrl+d"), ("esc", "ctrl+c", "ctrl+c")):
+        for k in keys:
+            pane_keys(pane, k)
+            time.sleep(0.3)
         end = now() + wait / 2
         while now() < end:
             time.sleep(1)
@@ -4700,9 +4840,51 @@ FALLBACK_FIRST = (
     "this conversation.")
 
 
+# Commands the leader runs unattended. hx itself (approve pushes, opens and merges PRs) plus read-only git / gh.
+# Each is allowed for both shell tools: on Windows Claude Code may run them through PowerShell instead of Bash.
+LEADER_ALLOW_CMDS = ["hx", "git log", "git diff", "git show", "git status", "git branch", "git rev-parse",
+                     "git ls-files", "gh pr view", "gh pr list", "gh pr checks", "gh pr diff", "gh issue view",
+                     "gh issue list"]
+
+
+def leader_allow_rules(cfg):
+    cmds = cfg.get("leader_allow_cmds") or LEADER_ALLOW_CMDS
+    return [f"{tool}({c}:*)" for c in cmds for tool in ("Bash", "PowerShell")]
+
+
+def ensure_leader_permissions(repo, cfg):
+    """Merge the leader's allow rules into <repo>/.claude/settings.local.json, so an unattended leader is never
+    stopped at a permission prompt / auto-mode block for its own hx commands (--allowedTools covers the session,
+    this also covers a leader the user resumes by hand). Existing settings and rules are kept; the file is
+    git-excluded locally so no worker or approve ever commits it."""
+    path = repo.root / ".claude" / "settings.local.json"
+    try:
+        # strict parse: a file that does not parse is left alone rather than replaced
+        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}") if path.exists() else {}
+        if not isinstance(data, dict) or not isinstance(data.get("permissions", {}), dict) \
+                or not isinstance(data.get("permissions", {}).get("allow", []), list):
+            raise ValueError("unexpected layout")
+        allow = data.setdefault("permissions", {}).setdefault("allow", [])
+        missing = [r for r in leader_allow_rules(cfg) if r not in allow]
+        if missing:
+            allow.extend(missing)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, data)
+        common = git(repo.root, "rev-parse", "--git-common-dir", check=False).stdout.strip()
+        if common:
+            excl = (repo.root / common if not Path(common).is_absolute() else Path(common)) / "info" / "exclude"
+            text = excl.read_text(encoding="utf-8") if excl.exists() else ""
+            if ".claude/settings.local.json" not in text.split("\n"):
+                excl.parent.mkdir(parents=True, exist_ok=True)
+                excl.write_text(text + ("" if not text or text.endswith("\n") else "\n")
+                                + ".claude/settings.local.json\n", encoding="utf-8")
+    except (OSError, ValueError) as e:
+        print(f"{C['y']}hx leader: could not update {path}: {e}{C['0']}", flush=True)
+
+
 def claude_leader_argv(cfg, pfile, model, name):
     cmd = [cfg["claude_path"], "--model", model, "--name", name, "--append-system-prompt-file", str(pfile),
-           "--allowedTools", "Bash(hx:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*)"]
+           "--allowedTools", ",".join(leader_allow_rules(cfg))]
     if cfg.get("leader_permission_mode"):
         cmd += ["--permission-mode", cfg["leader_permission_mode"]]
     return cmd
@@ -4719,6 +4901,7 @@ def run_fallback_leader(a, cfg, repo, pfile, st):
         die(f"leader_fallback.account {acc!r} is not a Claude account of this hx (`hx auth status`)")
     env = account_env(cfg, acc)
     claude_seed_config(acc, repo.root)
+    ensure_leader_permissions(repo, cfg)
     print(f"{C['y']}hx leader (fallback): Claude {fb['model']} on {acc} — {st['reason']}. "
           f"{acc} also runs workers; they share its quota.{C['0']}", flush=True)
     cmd = claude_leader_argv(cfg, pfile, fb["model"], "hx-leader-fallback")
@@ -4802,6 +4985,7 @@ def cmd_leader(a):
             deliver_leader(repo, a.goal)
         replace_process(cmd)
         return
+    ensure_leader_permissions(repo, cfg)
     cmd = claude_leader_argv(cfg, pfile, cfg["leader_model"], "hx-leader")
     # the leader runs under a known session id, so resuming never picks up another conversation in this repo
     sid_file = repo.dir / "leader_session"

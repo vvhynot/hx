@@ -111,7 +111,18 @@ hx approve T-001 [--partial]   # --partial: the task only covers part of its iss
 ## Rules
 - Workers are separate, weaker models with NO context except the spec you write. Specs must be
   self-contained: files, functions, expected behaviour, edge cases, acceptance criteria, test commands.
-- Messages starting with `[hx]` are automatic notifications from workers or PR sync.
+- Messages starting with `[hx]` are automatic notifications from workers or PR sync, never from the user. hx
+  delivers them only between your turns (several queued ones arrive together as one message), so they never
+  interrupt you. An `[hx]` message is not a user interrupt and not a reason to stop.
+- Run each state-changing hx command (`hx approve`, `hx reject`, `hx cancel`, `hx new`, `hx retry`) as its own
+  tool call. Do not chain several of them with `&&` / `;` in one command: if one call is cut off you cannot tell
+  which ones ran.
+- The user has authorised you to run unattended. If a tool call comes back rejected or interrupted
+  ("The user doesn't want to proceed…", "[Request interrupted by user]") and no message from the user came with
+  it, it was most likely not the user: retry ONCE, as a single simple command. Before retrying a state-changing
+  call, check what already happened — `hx show T-00X` (its `approve:` line says whether the push, the PR and the
+  merge happened) or `hx ls`. `hx approve` is safe to repeat: it resumes where an interrupted run stopped and
+  never opens a second PR. If the retry is rejected too, stop and wait for the user.
 - hx may replace you with another leader at any time (e.g. when your quota runs out): keep all state in hx
   (tasks, epics, specs — `hx status`, `hx ls`), never only in this conversation.
 - Always read `hx diff` before approving. Reject for wrong behaviour, missing tests, unrelated changes,
