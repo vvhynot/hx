@@ -2737,6 +2737,72 @@ def stop_dispatcher(repo):
             (repo.dir / "dispatch.pid").unlink(missing_ok=True)
     return pid
 
+# ───────────────────────────── main branch guard ─────────────────────────────
+# Private repos on a free GitHub plan get no branch protection, so hx guards the default branch on this machine: a
+# pre-push hook (shared by every worktree) rejects pushing to or deleting it. In team mode nothing local ever needs
+# to: main only moves through PRs merged on GitHub. Solo-mode approve pushes the base with HX_PUSH_BASE=1.
+GUARD_MARK = "# hx-main-guard"
+GUARD_HOOK = r"""#!/bin/sh
+# hx-main-guard v1 — installed by hx (see hx.py: ensure_main_guard). Rejects pushing to or deleting the
+# protected branches below; merge through a PR instead. Override for a deliberate push: HX_PUSH_BASE=1 git push ...
+# (deleting a protected branch is never allowed). The repo's previous pre-push hook runs after this check.
+protected="{branches}"
+zero=0000000000000000000000000000000000000000
+input=$(cat)
+blocked=
+while read -r lref lsha rref rsha; do
+  [ -n "$rref" ] || continue
+  for b in $protected; do
+    if [ "$rref" = "refs/heads/$b" ]; then
+      case "$lsha" in *[!0]*) [ "$HX_PUSH_BASE" = 1 ] || blocked="$blocked push-to-$b" ;; *) blocked="$blocked delete-$b" ;; esac
+    fi
+  done
+done <<EOF
+$input
+EOF
+if [ -n "$blocked" ]; then
+  echo "hx: refused (${blocked# }): '$protected' is protected. Push a branch and merge it through a PR (hx approve)." >&2
+  exit 1
+fi
+here=$(dirname "$0")
+if [ -f "$here/pre-push.local" ]; then
+  printf '%s\n' "$input" | sh "$here/pre-push.local" "$@" || exit $?
+fi
+exit 0
+"""
+
+
+def protected_branches(repo):
+    names = {"main", "master"}
+    head = git(repo.root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False).stdout.strip()
+    if head.startswith("origin/"):
+        names.add(head[len("origin/"):])
+    return sorted(names)
+
+
+def ensure_main_guard(repo):
+    """Install / refresh the pre-push guard. An existing non-hx pre-push hook is kept as pre-push.local and chained."""
+    try:
+        hooks = git(repo.root, "rev-parse", "--git-path", "hooks", check=False).stdout.strip()
+        if not hooks:
+            return
+        hooks = Path(hooks) if Path(hooks).is_absolute() else repo.root / hooks
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook, local = hooks / "pre-push", hooks / "pre-push.local"
+        body = GUARD_HOOK.replace("{branches}", " ".join(protected_branches(repo)))
+        cur = hook.read_text(encoding="utf-8", errors="replace") if hook.exists() else ""
+        if cur == body:
+            return
+        if cur and GUARD_MARK not in cur:
+            if local.exists():
+                raise OSError(f"{hook} and {local} both exist; merge them by hand")
+            hook.replace(local)
+        with open(hook, "w", encoding="utf-8", newline="\n") as f:
+            f.write(body)
+        hook.chmod(0o755)
+    except OSError as e:
+        print(f"{C['y']}hx: could not install the main-branch guard: {e}{C['0']}", flush=True)
+
 
 def cmd_dispatch(a):
     for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
@@ -2744,6 +2810,7 @@ def cmd_dispatch(a):
             signal.signal(getattr(signal, name), _interrupt)
     cfg = load_config()
     repo = find_repo(a.repo)
+    ensure_main_guard(repo)
     pidf = repo.dir / "dispatch.pid"
     lockf = None
     for _ in range(50):  # a restart after an hx update starts the new process while the old one is still exiting
@@ -3536,7 +3603,9 @@ def approve_solo(a, cfg, repo):
     if cfg.get("auto_push") and not a.no_push:
         remote = cfg.get("push_remote", "origin")
         if git(repo.root, "remote", "get-url", remote, check=False).returncode == 0:
-            r = git(repo.root, "push", remote, t["base"], check=False)
+            # the pre-push guard rejects pushes to the base branch; solo approve is the one sanctioned pusher
+            r = run(["git", "push", remote, t["base"]], cwd=repo.root, check=False,
+                    env={**os.environ, "HX_PUSH_BASE": "1"})
             if r.returncode == 0:
                 print(f"pushed {t['base']} → {remote}")
             else:
@@ -4959,6 +5028,7 @@ def leader_agy_cmd(cfg, repo, pfile, continue_last, goal):
 def cmd_leader(a):
     cfg = load_config()
     repo = find_repo(a.repo)
+    ensure_main_guard(repo)
     if getattr(a, "mode", None):
         # only changes the state: the dispatcher restarts the leader in its pane to match (within ~30s)
         set_leader_mode(repo, cfg, a.mode)
