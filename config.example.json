@@ -23,17 +23,20 @@
       "gemini-4-hydrogen-xhigh"
     ],
     "normal": [
+      "gemini-helium-high",
       "gemini-4-hydrogen-high",
       "claude-sonnet-5-5-medium",
       "claude:sonnet@medium"
     ],
     "easy": [
+      "gemini-helium-low",
       "gemini-4-hydrogen-low",
       "claude:haiku"
     ],
     "research": [
+      "gemini-helium-high",
+      "gemini-helium-medium",
       "gemini-4-hydrogen-high",
-      "gemini-4-hydrogen-medium",
       "claude:sonnet@medium"
     ]
   },
@@ -63,12 +66,14 @@
     "free": {
       "rank": 1,
       "models": [
+        "gemini-helium-*",
         "gemini-4-hydrogen-*"
       ]
     },
     "plus": {
       "rank": 2,
       "models": [
+        "gemini-helium-*",
         "gemini-4-hydrogen-*"
       ]
     },

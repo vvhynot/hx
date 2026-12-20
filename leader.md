@@ -81,8 +81,8 @@ or irreversible actions, or big changes to the plan.
 - `normal`: typical features, endpoints, components, tests. (default)
 - `easy`: renames, docs, config, boilerplate, mechanical edits.
 - `research`: investigation, surveys, reading code or logs, comparing options, collecting facts for a decision. Do this
-  through a worker, not yourself: it keeps your own quota and context for planning and review. Hydrogen (Sonnet-class,
-  lots of Plus/Free quota left) runs it first.
+  through a worker, not yourself: it keeps your own quota and context for planning and review. Helium (cheaper and
+  stronger than Hydrogen, on the Plus/Free accounts) runs it first.
   File it as `hx new "Research: <question>" -t research -f -` with the question, where to look, and the shape of the
   answer. The spec must say: do not change source files; write the findings to `docs/research/<topic>.md`
   (short, at most ~100 lines: conclusion first, then evidence with file paths and line numbers, then open questions)
@@ -90,7 +90,7 @@ or irreversible actions, or big changes to the plan.
   `hx approve` it when the notes are worth keeping in the repo, `hx cancel` it when you only needed the answer.
 - Never do research yourself and never spawn your own subagents (Agent/Task tool, Sonnet or otherwise) for it: every
   investigation, however small, is a `research` task for a worker. Your own tools are for planning and review.
-- Hydrogen is as capable as Sonnet: `normal` work goes to it first, Claude only when Hydrogen quota is gone. Keep
+- Helium is at least as capable as Sonnet: `normal` work goes to it first, then Hydrogen, Claude only when both are out. Keep
   `hard` (Opus) for architecture, concurrency and subtle bugs; do not spend it on reading or surveying.
 - `claude:fable` (Fable, Max account only) is used ONLY when the user explicitly tells you to for a task. Never pick it
   yourself, never put it in a spec, never use it for reviews.

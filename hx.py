@@ -102,11 +102,11 @@ DEFAULT_CONFIG = {
     "tiers": {
         "hard": ["claude-opus-5-5-high", "gemini-4-carbon-high", "claude:opus", "gemini-4-neon-high",
                  "gemini-4-hydrogen-xhigh"],
-        # Hydrogen is Sonnet-class and the Plus/Free accounts have plenty of it: normal work and research go
-        # there first, Claude is the fallback
-        "normal": ["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium", "claude:sonnet@medium"],
-        "easy": ["gemini-4-hydrogen-low", "claude:haiku"],
-        "research": ["gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "claude:sonnet@medium"],
+        # Helium (newer, cheaper and stronger than Hydrogen) runs on the Plus/Free accounts: normal work and
+        # research go there first, Hydrogen when Helium's quota is gone, Claude after that
+        "normal": ["gemini-helium-high", "gemini-4-hydrogen-high", "claude-sonnet-5-5-medium", "claude:sonnet@medium"],
+        "easy": ["gemini-helium-low", "gemini-4-hydrogen-low", "claude:haiku"],
+        "research": ["gemini-helium-high", "gemini-helium-medium", "gemini-4-hydrogen-high", "claude:sonnet@medium"],
     },
     # used only when every account is out of quota for all of a tier's models
     "fallback_models": ["claude:sonnet"],
@@ -115,9 +115,9 @@ DEFAULT_CONFIG = {
     # Set an account's plan with `hx auth plan acc3 pro`; accounts without a plan run anything at rank 0 except Fable.
     # A user config's "plans" adds to / replaces these by name.
     "plans": {
-        "free": {"rank": 1, "models": ["gemini-4-hydrogen-*"]},  # Google AI Free / Plus: Hydrogen only
-        "plus": {"rank": 2, "models": ["gemini-4-hydrogen-*"]},
-        # pro leaves Hydrogen to the cheaper accounts: its Gemini quota is shared with Carbon/Neon
+        "free": {"rank": 1, "models": ["gemini-helium-*", "gemini-4-hydrogen-*"]},  # Google AI Free / Plus
+        "plus": {"rank": 2, "models": ["gemini-helium-*", "gemini-4-hydrogen-*"]},
+        # pro leaves Helium/Hydrogen to the cheaper accounts: its Gemini quota is shared with Carbon/Neon
         "pro": {"rank": 3, "models": ["gemini-4-carbon-*", "gemini-4-neon-*", "claude-*"]},
         # Claude Pro: no Fable (`claude:fable` runs only on a Max account, and only when asked for with -m)
         "claude-pro": {"rank": 0, "models": ["claude:*opus*", "claude:*sonnet*", "claude:*haiku*"]},
@@ -1166,7 +1166,7 @@ AGENT_TIER_MODELS = {
     "pi": {"normal": "default"},
 }
 # the cheapest model for `hx auth test`
-AGENT_TEST_MODEL = {"antigravity": "gemini-3.8-flash-low", "claude": "haiku"}
+AGENT_TEST_MODEL = {"antigravity": "gemini-helium-low", "claude": "haiku"}
 # sign-in problems of the non-agy CLIs (agy's are in config account_error_patterns)
 AGENT_AUTH_ERRORS = ["not logged in", "please run /login", "authentication_error", "invalid api key",
                      "invalid x-api-key", "login required", "no models available"]
@@ -1443,7 +1443,7 @@ def model_family(model):
         fam = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in m), m)
         return f"{kind}:{fam}"
     m = mid.lower()
-    for x in ("neon", "argon", "carbon"):  # each Gemini 4 model has its own quota
+    for x in ("neon", "argon", "carbon", "helium"):  # each Gemini model has its own quota
         if "gemini" in m and x in m:
             return f"gemini-{x}"
     if "gemini" in m and "pro" in m:

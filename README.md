@@ -136,20 +136,20 @@ hx sync                            # PR 머지 여부 바로 확인
 | 난이도 | 기본 순서 | 이유 |
 |---|---|---|
 | hard | Claude Opus 5.5 High → Gemini 4 Carbon High → Claude Opus 5.5 (Claude 구독) → Gemini 4 Neon High → Hydrogen XHigh | 코딩 최상위 두 모델(Opus 5.5 ≈ Carbon)을 서로 다른 할당량(Antigravity Claude / Antigravity Gemini / Claude 구독)으로 번갈아 둬서 어려운 작업이 오래 이어지게 |
-| normal | Gemini 4 Hydrogen High → Claude Sonnet 5.5 Medium (Claude 구독, `claude:sonnet@medium`) → Claude Sonnet 5.5 Medium (Antigravity Pro) | Hydrogen이 Sonnet급이고 Plus/Free 계정 할당량이 넉넉해서 먼저 쓰고, 떨어지면 Claude로 |
-| easy | Gemini 4 Hydrogen Low → Claude Haiku 5.5 (Claude 구독) | 짧고 기계적인 작업 |
-| research | Gemini 4 Hydrogen High → Hydrogen Medium → Claude Sonnet (Claude 구독) | 조사·문헌·로그 분석 같은 읽기 작업. 리더 할당량을 아끼려고 워커(Hydrogen)에게 맡기고, 결과는 `docs/research/<주제>.md` 와 5줄 요약으로 받는다 |
+| normal | Gemini Helium High → Gemini 4 Hydrogen High → Claude Sonnet 5.5 Medium (Claude 구독, `claude:sonnet@medium`) → Claude Sonnet 5.5 Medium (Antigravity Pro) | Helium이 Hydrogen보다 싸고 좋아서 Plus/Free 계정에서 먼저 쓰고, 할당량이 떨어지면 Hydrogen, 그다음 Claude로 |
+| easy | Gemini Helium Low → Gemini 4 Hydrogen Low → Claude Haiku 5.5 (Claude 구독) | 짧고 기계적인 작업 |
+| research | Gemini Helium High → Helium Medium → Hydrogen High → Claude Sonnet (Claude 구독) | 조사·문헌·로그 분석 같은 읽기 작업. 리더 할당량을 아끼려고 워커(Helium)에게 맡기고, 결과는 `docs/research/<주제>.md` 와 5줄 요약으로 받는다 |
 
 ### 플랜 (계정마다 쓸 수 있는 모델)
-Antigravity는 플랜마다 모델이 다르다 (2026-11-30부터 Free/Plus는 Hydrogen만, Pro는 Neon·Carbon·Hydrogen + Claude 5.5).
+Antigravity는 플랜마다 모델이 다르다 (2026-11-30부터 Free/Plus는 Hydrogen만, Pro는 Neon·Carbon·Hydrogen + Claude 5.5; 2026-12에 Helium이 추가돼 Plus에서도 쓸 수 있다).
 ```bash
 hx auth plan                 # 플랜과 계정별 지정 보기
-hx auth plan acc1 plus       # free / plus: gemini-4-hydrogen-* 만 (rank 1 / 2)
-hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Hydrogen은 Plus 계정에 맡긴다
+hx auth plan acc1 plus       # free / plus: gemini-helium-*, gemini-4-hydrogen-* (rank 1 / 2)
+hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Helium·Hydrogen은 Plus 계정에 맡긴다
 ```
 - 계정이 쓸 수 있는 모델 = agy가 그 계정에 주는 목록 ∩ 플랜이 허용하는 패턴. 플랜은 config의 `plans`에서 고친다.
-- 여러 계정이 같은 모델을 쓸 수 있으면 **rank가 낮은 플랜부터** 쓴다. 그래서 Hydrogen은 무료 계정들이 먼저 맡고,
-  유료 계정은 무료 계정들의 할당량이 모두 떨어졌을 때만 Hydrogen을 맡는다 — 유료 할당량은 Carbon/Neon/Claude 5.5용으로 남는다.
+- 여러 계정이 같은 모델을 쓸 수 있으면 **rank가 낮은 플랜부터** 쓴다. 그래서 Helium·Hydrogen은 무료 계정들이 먼저 맡고,
+  유료 계정은 무료 계정들의 할당량이 모두 떨어졌을 때만 이 모델들을 맡는다 — 유료 할당량은 Carbon/Neon/Claude 5.5용으로 남는다.
 - Claude 모델은 Gemini와 할당량이 따로라서, 유료 계정의 Claude 5.5는 Gemini 할당량과 별개로 쓸 수 있다.
 - `hx auth add`에서도 플랜을 묻는다 (`--plan pro`).
 
