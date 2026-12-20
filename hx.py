@@ -1902,6 +1902,18 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
             cmd.remove(prompt)        # `claude -p` reads the prompt from stdin
         else:
             cmd[cmd.index(prompt)] = "-"  # `codex exec -` does
+    elif parse_model(model)[0] == "pi" and prompt in cmd:
+        # pi.cmd (npm shim) cut the multi-line argument at its first newline too: the worker only got the "You are
+        # wN ..." line. `pi -p` reads the task from stdin when no message is given. Keep a copy of the prompt per
+        # attempt (also for failed attempts) so a bad run can be replayed.
+        stdin_text = prompt
+        cmd.remove(prompt)
+        try:
+            pf = repo.dir / "prompts" / f"{t['id']}-a{attempt_no}.md"
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            pf.write_text(prompt, encoding="utf-8")
+        except OSError:
+            pass
 
     limit = duration_sec(cfg["task_timeout"]) + 120  # agy enforces its own; this covers the other CLIs
     start = now()
@@ -3455,7 +3467,9 @@ def approve_merge(a, cfg, repo, tid, num):
         print("the task is done from hx's side; dependents unblock when the PR is merged (hx sync).")
         return
     # the leader reviewed it: merge now. A failure (conflict, required checks/reviews) leaves the PR open.
-    mr = gh(repo, "pr", "merge", str(num), "--squash", check=False)
+    # merge_method: squash (default) | rebase | merge. rebase keeps the worker commits' author on the base branch.
+    method = cfg.get("merge_method") or "squash"
+    mr = gh(repo, "pr", "merge", str(num), f"--{method}", check=False)
     if mr.returncode == 0 or pr_state(repo, num) == "MERGED":
         approve_step(repo, tid, merge="merged", merged_at=ts())
         sync_prs(repo, cfg, force=True)
