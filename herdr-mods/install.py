@@ -51,7 +51,7 @@ def main():
     for m in MODS:
         dst = HOME / "mods" / m
         dst.mkdir(parents=True, exist_ok=True)
-        for f in ("main.js", "mod.json", "shot.py"):
+        for f in ("main.js", "mod.json", "shot.py", "coralbricks.png"):
             if (HERE / m / f).exists():
                 shutil.copyfile(HERE / m / f, dst / f)
         print("mod", m, "->", dst)
