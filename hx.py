@@ -602,6 +602,15 @@ def hc_term(addr):
     return res if isinstance(res, dict) and res.get("address") else None
 
 
+def hc_term_state(addr):
+    """Is the terminal still there? → ("live" | "ended" | "unknown", record). A lookup that fails (hc too slow
+    on a loaded machine, daemon restarting) is "unknown", never "ended": only an answer from hc ends a run."""
+    res, err = hc("get", addr)
+    if isinstance(res, dict) and res.get("address"):
+        return ("live" if res.get("state") == "live" else "ended"), res
+    return ("ended" if "not_found" in err else "unknown"), {}
+
+
 def hc_procs(addr):
     t = hc_term(addr)
     fg = (t or {}).get("foreground") or {}
@@ -2119,6 +2128,9 @@ def at_bypass_accept_screen(screen):
     return "bypass permissions mode" in s and "yes, i accept" in s
 
 
+HC_LOST_HOLD = 600  # seconds hc may fail to answer before an interactive run is given up
+
+
 def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
     """Run an Antigravity worker as an interactive `agy` in a child terminal of this task's terminal.
     The herdr app recognises interactive agy (not `agy -p`) as an agent, so it is listed as a sub-agent of the
@@ -2171,7 +2183,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     limit = duration_sec(cfg["task_timeout"]) + 120
     start, seen_working, done_at, blocked_at = now(), False, None, None
     status, cancelled, timed_out, rc, why = None, False, False, 0, ""
-    at_accept, last_peek = False, 0
+    at_accept, last_peek, lost_at = False, 0, None
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
         print(f"▶ interactive {kind} in terminal {addr} (listed under the leader in the app); report → {report.name}")
@@ -2186,10 +2198,21 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                 break
             info = next((x for x in hc_terminals() if x.get("address") == addr), None)
             if not info or info.get("state") != "live":
-                full_info = hc_term(addr) or {}
-                rc = full_info.get("exit_code") or 1
-                why = f"{kind} exited before finishing"
-                break
+                state, full_info = hc_term_state(addr)
+                if state == "ended":
+                    rc = full_info.get("exit_code") or 1
+                    why = f"{kind} exited before finishing"
+                    break
+                # `hc ls` failed or was incomplete: the agent is probably still working, so do not kill it
+                if state == "live":
+                    lost_at = None
+                else:
+                    lost_at = lost_at or now()
+                    if now() - lost_at > HC_LOST_HOLD:
+                        rc, why = 1, f"hc did not answer for {HC_LOST_HOLD // 60}m (terminal {addr})"
+                        break
+                continue
+            lost_at = None
             status = info.get("status")
             # fail fast at the bypass-permissions accept screen (it never goes away by itself); never press a key
             # there — accepting is the user's decision
