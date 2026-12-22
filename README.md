@@ -135,8 +135,8 @@ hx sync                            # PR 머지 여부 바로 확인
 
 | 난이도 | 기본 순서 | 이유 |
 |---|---|---|
-| hard | Claude Opus 5.5 High → Gemini 4 Carbon High → Claude Opus 5.5 (Claude 구독) → Gemini 4 Neon High → Hydrogen XHigh | 코딩 최상위 두 모델(Opus 5.5 ≈ Carbon)을 서로 다른 할당량(Antigravity Claude / Antigravity Gemini / Claude 구독)으로 번갈아 둬서 어려운 작업이 오래 이어지게 |
-| normal | Gemini Helium High → Gemini 4 Hydrogen High → Claude Sonnet 5.5 Medium (Claude 구독, `claude:sonnet@medium`) → Claude Sonnet 5.5 Medium (Antigravity Pro) | Helium이 Hydrogen보다 싸고 좋아서 Plus/Free 계정에서 먼저 쓰고, 할당량이 떨어지면 Hydrogen, 그다음 Claude로 |
+| hard | Claude Opus 5.5 High → Gemini 4 Carbon High → Claude Opus 5.6 (Claude 구독) → Gemini 4 Neon High → Hydrogen XHigh | 코딩 최상위 두 모델(Opus 5.5 ≈ Carbon)을 서로 다른 할당량(Antigravity Claude / Antigravity Gemini / Claude 구독)으로 번갈아 둬서 어려운 작업이 오래 이어지게 |
+| normal | Gemini Helium High → Gemini 4 Hydrogen High → Claude Sonnet 5.6 Medium (Claude 구독, `claude:sonnet@medium`) → Claude Sonnet 5.5 Medium (Antigravity Pro) | Helium이 Hydrogen보다 싸고 좋아서 Plus/Free 계정에서 먼저 쓰고, 할당량이 떨어지면 Hydrogen, 그다음 Claude로 |
 | easy | Gemini Helium Low → Gemini 4 Hydrogen Low → Claude Haiku 5.5 (Claude 구독) | 짧고 기계적인 작업 |
 | research | Gemini Helium High → Helium Medium → Hydrogen High → Claude Sonnet (Claude 구독) | 조사·문헌·로그 분석 같은 읽기 작업. 리더 할당량을 아끼려고 워커(Helium)에게 맡기고, 결과는 `docs/research/<주제>.md` 와 5줄 요약으로 받는다 |
 
@@ -150,6 +150,7 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Helium·Hy
 - 계정이 쓸 수 있는 모델 = agy가 그 계정에 주는 목록 ∩ 플랜이 허용하는 패턴. 플랜은 config의 `plans`에서 고친다.
 - 여러 계정이 같은 모델을 쓸 수 있으면 **rank가 낮은 플랜부터** 쓴다. 그래서 Helium·Hydrogen은 무료 계정들이 먼저 맡고,
   유료 계정은 무료 계정들의 할당량이 모두 떨어졌을 때만 이 모델들을 맡는다 — 유료 할당량은 Carbon/Neon/Claude 5.5용으로 남는다.
+- Claude 구독(`claude:opus`, `claude:sonnet`)은 config `claude_aliases`로 최신 ID(지금 `claude-opus-5-6`, `claude-sonnet-5-6`)를 직접 넘긴다 — Claude Code의 `opus`/`sonnet` 별칭이 새 모델을 늦게 따라가서. 새 모델이 나오면 여기만 바꾸면 된다. Antigravity에는 아직 Claude 5.5만 있다.
 - Claude 모델은 Gemini와 할당량이 따로라서, 유료 계정의 Claude 5.5는 Gemini 할당량과 별개로 쓸 수 있다.
 - `hx auth add`에서도 플랜을 묻는다 (`--plan pro`).
 
@@ -178,7 +179,7 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Helium·Hy
 - 저장소별 상태: `<저장소>/.hx/` (git에서 자동 제외)
 - 잠자기 방지: 배정기가 떠 있는 동안 맥이 잠들지 않음 (`caffeinate`). 끄려면 `"prevent_sleep": false`.
 - 리더에게 가는 `[hx]` 알림: 리더가 승인 대화상자에 멈춰 있으면 `.hx/leader_queue.json`에 쌓였다가 풀리면 전달된다.
-- 리더 폴백 (`leader_agent: "agy"`일 때): 리더 계정의 Gemini 쿼터(5시간 또는 주간)가 바닥나면 배정기가 리더 창의 리더를 `leader_fallback`의 Claude 리더(기본 acc1 · claude-opus-5-5)로 바꿔 띄우고, 쿼터가 리셋되거나 두 창 모두 `resume_below_pct`(90%) 아래로 내려가면 Gemini 리더로 되돌린다(최소 10분 간격). 상태는 `.hx/leader_mode.json`, 확인은 `hx leader-mode`, 강제 전환은 `hx leader --mode fallback|primary` (`--mode auto`까지 유지). 전환 순간 리더가 하던 턴은 끊긴다.
+- 리더 폴백 (`leader_agent: "agy"`일 때): 리더 계정의 Gemini 쿼터(5시간 또는 주간)가 바닥나면 배정기가 리더 창의 리더를 `leader_fallback`의 Claude 리더(기본 acc1 · claude-opus-5-6)로 바꿔 띄우고, 쿼터가 리셋되거나 두 창 모두 `resume_below_pct`(90%) 아래로 내려가면 Gemini 리더로 되돌린다(최소 10분 간격). 상태는 `.hx/leader_mode.json`, 확인은 `hx leader-mode`, 강제 전환은 `hx leader --mode fallback|primary` (`--mode auto`까지 유지). 전환 순간 리더가 하던 턴은 끊긴다.
 - 빌드 캐시 정리 (`cache_janitor`, 기본 켜짐): 배정기가 10분마다 백그라운드에서 `.hx/wt`를 정리한다. 머지·취소된 태스크의 워크트리는 통째로 지우고(취소인데 커밋 안 된 변경이 있으면 워크트리는 두고 캐시만), `review`/`failed`/`pr`로 `keep_hours`(6시간) 넘게 지난 태스크와 git에 등록되지 않은 디렉터리는 빌드 출력(`target/`, `build/`)만 지운다. running/queued/backlog 태스크와 러너가 살아 있는 워크트리는 건드리지 않는다. 바로 확인/실행: `hx gc --dry-run` / `hx gc`. 끄려면 `"cache_janitor": {"enabled": false}`.
 - 끝난 태스크 터미널 닫기 (`close_task_terminals`, 기본 켜짐): 태스크가 머지·취소·닫힘(`merged`/`cancelled`/`closed`)이 되면(`hx approve`, `hx cancel`, PR 머지 감지) 그 태스크의 워커 터미널(`<저장소>-t-NNN`)과 에이전트 터미널(`<저장소>-t-NNN-agy`)을 `hc kill` + `hc rm`으로 닫아 탭이 쌓이지 않게 한다. 배정기도 10분마다 이 저장소의 태스크 터미널 중 태스크가 끝났거나 없는 것을 정리한다. running/queued/review/failed/pr 태스크, 러너가 살아 있는 태스크, 리더 터미널은 건드리지 않는다. 끄려면 `"close_task_terminals": false`.
 - `"shared_cargo_target": true`면 워커들의 cargo가 저장소당 하나인 `.hx/cargo-target`을 같이 쓴다(`CARGO_TARGET_DIR`가 이미 있으면 그대로). 디스크는 아끼지만 동시 빌드가 잠금으로 줄을 서므로 기본은 꺼짐.

@@ -51,13 +51,16 @@ DEFAULT_CONFIG = {
     "agy_path": shutil.which("agy") or str(REAL_HOME / ".local/bin/agy"),
     "claude_path": "claude",
     "leader_model": "opus",
+    # Claude Code's own "opus"/"sonnet" aliases can lag behind a new release: hx sends these IDs instead, so
+    # leader_model "opus", claude:opus and claude:sonnet@medium run the newest model. Update here on a release.
+    "claude_aliases": {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6"},
     "leader_agent": "claude",       # "claude" | "agy" (Gemini leader, see leader_agy_cmd)
     "leader_account": "",           # agy leader: which Antigravity account's quota the leader uses
     "leader_agy_model": "gemini-4-neon-high",
     # Gemini leader only: when leader_account's Gemini quota (5h or weekly) is used up, the dispatcher swaps the
     # leader for a Claude Code leader on `account` (`model`) and back once the quota has reset or both windows are
     # below resume_below_pct. State: <repo>/.hx/leader_mode.json; `hx leader-mode`, `hx leader --mode ...`.
-    "leader_fallback": {"enabled": True, "agent": "claude", "account": "acc1", "model": "claude-opus-5-5",
+    "leader_fallback": {"enabled": True, "agent": "claude", "account": "acc1", "model": "claude-opus-5-6",
                         "resume_below_pct": 90},
     # auto = leader runs tests/builds without asking you (Claude Code auto mode)
     "leader_permission_mode": "auto",
@@ -1246,6 +1249,11 @@ def parse_model(model):
     return "antigravity", model
 
 
+def claude_model(cfg, m):
+    """'opus' → 'claude-opus-5-6' (config claude_aliases); full IDs and other names pass through."""
+    return (cfg.get("claude_aliases") or {}).get(m, m)
+
+
 def agent_bin(cfg, kind):
     if kind == "antigravity":
         return cfg["agy_path"]
@@ -1300,6 +1308,7 @@ def agent_cmd(cfg, model, prompt, wt):
     if kind == "claude":
         # claude:sonnet@medium → --model sonnet --effort medium
         m, _, effort = m.partition("@")
+        m = claude_model(cfg, m)
         return [b, "-p", prompt, "--dangerously-skip-permissions", "--add-dir", str(wt)] + \
                (["--model", m] if m not in ("", "default") else []) + (["--effort", effort] if effort else [])
     if kind == "codex":
@@ -2134,6 +2143,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
             print(f"[{ts()}] could not prepare the claude config ({e}) — using `claude -p`")
             return None
         mm, _, effort = m.partition("@")
+        mm = claude_model(cfg, mm)
         # no --add-dir: it asks "do you trust this directory?" for every new one, and bypass mode doesn't need it
         argv = ["--dangerously-skip-permissions"] \
             + (["--model", mm] if mm not in ("", "default") else []) + (["--effort", effort] if effort else []) \
@@ -4966,7 +4976,7 @@ def ensure_leader_permissions(repo, cfg):
 
 
 def claude_leader_argv(cfg, pfile, model, name):
-    cmd = [cfg["claude_path"], "--model", model, "--name", name, "--append-system-prompt-file", str(pfile),
+    cmd = [cfg["claude_path"], "--model", claude_model(cfg, model), "--name", name, "--append-system-prompt-file", str(pfile),
            "--allowedTools", ",".join(leader_allow_rules(cfg))]
     if cfg.get("leader_permission_mode"):
         cmd += ["--permission-mode", cfg["leader_permission_mode"]]
