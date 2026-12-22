@@ -5212,6 +5212,12 @@ def reattach(a, cfg, repo, found, kind="herdr"):
                 ok = restart_leader(repo, pane)
                 actions.append(f"leader: {'switched' if ok else 'could not switch'} to the {eff['mode']} leader "
                                f"({eff['agent']} · {eff['model']})")
+            elif leader_running(pane) and getattr(a, "restart_leader", False):
+                if a.goal:
+                    deliver_leader(repo, a.goal)
+                ok = restart_leader(repo, pane)
+                actions.append(f"leader: {'restarted' if ok else 'could not restart'} "
+                               f"({eff['agent']} · {eff['model']}, resumes its own conversation)")
             elif leader_running(pane):
                 if a.goal:
                     deliver_leader(repo, a.goal)
@@ -5477,6 +5483,9 @@ def main():
     p.add_argument("goal", nargs="?", help="initial goal for the leader to run autonomously")
     p.add_argument("--workers", type=int, help="worker slots (parallel tasks) for this session")
     p.add_argument("--no-leader", action="store_true")
+    p.add_argument("--restart-leader", action="store_true",
+                   help="stop a running leader and start it again on its own conversation (picks up a new model or "
+                        "config; its in-flight turn is lost)")
     p.add_argument("--force", action="store_true", help="always open a new workspace")
     p.add_argument("--mux", choices=["herdr", "hc"], help="terminal backend for this start (default: config \"mux\")")
     add("down", cmd_down, "close the leader + task workspaces, stop the dispatcher")
