@@ -1946,6 +1946,65 @@ def duration_sec(s):
     return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
 
 
+class PiView:
+    """Turns the event stream of `pi --mode json` into lines that show what the worker is doing. Plain `pi -p`
+    prints nothing until it is done, so its terminal looked dead for hours."""
+
+    def __init__(self):
+        self.result = ""    # text of the last assistant message: the reply to hx
+        self.error = ""     # set if the last assistant message ended with an error
+        self.other = []     # lines that are not events (stderr), kept for the quota / login checks
+
+    def output(self):
+        return "\n".join(x for x in ("".join(self.other).strip(), self.result, self.error) if x)
+
+    def feed(self, line):
+        """What to show for one line of output ("" = nothing)."""
+        try:
+            e = json.loads(line)
+            kind = e["type"]
+        except (ValueError, TypeError, KeyError):
+            self.other.append(line)
+            return line
+        if kind == "tool_execution_start":
+            return self.tool(e.get("toolName"), e.get("args"))
+        if kind == "tool_execution_end" and e.get("isError"):
+            return f"    ✗ {self.brief(self.text(e.get('result')), 300)}\n"
+        if kind == "message_end":
+            m = e.get("message") or {}
+            if m.get("role") != "assistant":
+                return ""
+            text = self.text(m).strip()
+            self.error = ""
+            if m.get("stopReason") in ("error", "aborted"):
+                self.error = f"pi: {m['stopReason']}: {m.get('errorMessage') or 'no message'}"
+            if text:
+                self.result = text
+            return "".join(f"\n{x}\n" for x in (text, self.error) if x)
+        if kind == "compaction_start":
+            return "  … summarising the conversation\n"
+        if kind == "auto_retry_start":
+            return f"  … retry: {self.brief(e.get('errorMessage'), 200)}\n"
+        return ""
+
+    def tool(self, name, args):
+        args = args if isinstance(args, dict) else {}
+        what = next((args[k] for k in ("command", "path", "file_path", "pattern", "url") if args.get(k)), args)
+        return f"  • {name} {self.brief(what, 160)}\n"
+
+    @staticmethod
+    def brief(x, limit):
+        x = " ".join(str(x or "").split())
+        return x if len(x) <= limit else x[:limit - 1] + "…"
+
+    @staticmethod
+    def text(m):
+        content = m.get("content") if isinstance(m, dict) else m
+        if isinstance(content, list):
+            return "\n".join(str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+        return str(content or "")
+
+
 def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path):
     if agy_interactive(cfg, repo, model):
         res = run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_path)
@@ -1956,6 +2015,7 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
     # Windows .cmd shims (npm's claude.CMD, codex.CMD) cut a multi-line argument at its first newline, so the
     # worker only saw the first line of its task. Those CLIs read the prompt from stdin instead.
     stdin_text = None
+    view = None
     if WIN and str(cmd[0]).lower().endswith((".cmd", ".bat")) and parse_model(model)[0] in ("claude", "codex")             and prompt in cmd:
         stdin_text = prompt
         if parse_model(model)[0] == "claude":
@@ -1968,6 +2028,8 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
         # attempt (also for failed attempts) so a bad run can be replayed.
         stdin_text = prompt
         cmd.remove(prompt)
+        cmd += ["--mode", "json"]  # events as they happen instead of only the last reply
+        view = PiView()
         try:
             pf = repo.dir / "prompts" / f"{t['id']}-a{attempt_no}.md"
             pf.parent.mkdir(parents=True, exist_ok=True)
@@ -1977,7 +2039,7 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
 
     limit = duration_sec(cfg["task_timeout"]) + 120  # agy enforces its own; this covers the other CLIs
     start = now()
-    with open(log_path, "a") as log:
+    with open(log_path, "a", encoding="utf-8", errors="replace") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} =====\n")
         log.flush()
         proc = subprocess.Popen(cmd, cwd=str(wt), env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
@@ -2031,10 +2093,19 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
         def pump():
             try:
                 for line in proc.stdout:
+                    if view:
+                        try:
+                            line = view.feed(line)
+                        except (AttributeError, TypeError, KeyError):
+                            continue  # an event of another shape than documented must not end the run
+                        if not line:
+                            continue
                     sys.stdout.write(line)
                     sys.stdout.flush()
                     log.write(line)
-                    out_lines.append(line)
+                    log.flush()
+                    if not view:
+                        out_lines.append(line)
             except (OSError, ValueError):
                 pass
             finally:
@@ -2066,6 +2137,10 @@ def run_agent(cfg, repo, t, worker, wt, prompt, model, account, attempt_no, log_
                     cur.pop("running_worker", None)
                     repo.save(cur)
             raise
+        if view:
+            out_lines.append(view.output())
+            if view.error and not rc:
+                rc = 1
         log.write(f"\n===== exit {rc} after {int(now() - start)}s =====\n")
     return rc, "".join(out_lines), now() - start, cancelled["v"]
 
