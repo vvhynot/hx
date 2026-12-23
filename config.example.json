@@ -113,8 +113,18 @@
   "review_backlog": 4,
   "cache_janitor": {
     "enabled": true,
-    "keep_hours": 6
+    "keep_hours": 6,
+    "scratch_hours": 2,
+    "min_free_gb": 60
   },
   "close_task_terminals": true,
-  "shared_cargo_target": false
+  "shared_cargo_target": false,
+  "load_guard": {
+    "max_cpu": 85,
+    "min_free_ram_gb": 3,
+    "min_free_disk_gb": 20,
+    "start_gap_sec": 20
+  },
+  "worker_env": {},
+  "worker_low_priority": true
 }
