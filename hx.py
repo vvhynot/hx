@@ -198,11 +198,17 @@ def ts(t=None):
 
 
 def read_json(p, default=None):
-    try:
-        with open(p) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
+    # Windows refuses to open a file for a moment while another process replaces it (write_json): retry
+    for attempt in range(12):
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return default
+        except PermissionError:
+            if not WIN or attempt == 11:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def write_json(p, data):
@@ -1820,11 +1826,13 @@ def set_worker_state(repo, worker, **kw):
     write_json(p, d)
 
 
-def claim_task(repo, worker):
+def claim_task(repo, worker, only_tier=None):
     with flock(repo.lock):
         cands = []
         for t in repo.all():
             if t["status"] != "queued" or not deps_ok(repo, t):
+                continue
+            if only_tier and t.get("tier") != only_tier:
                 continue
             if t.get("worker") and t["worker"] != worker:
                 continue
@@ -2877,6 +2885,33 @@ def ensure_main_guard(repo):
         print(f"{C['y']}hx: could not install the main-branch guard: {e}{C['0']}", flush=True)
 
 
+def dispatch_round(repo, cfg, slots, sess, log):
+    """Start queued tasks on free slots, as far as the review backlog and the machine's load allow."""
+    backlog = int(cfg.get("review_backlog") or 0)
+    waiting = sum(1 for x in repo.all() if x["status"] == "review") if backlog else 0
+    # the leader is behind on reviews: more output would only pile up. Research tasks still run, because the
+    # reviews themselves are research tasks: holding them too would block the way out.
+    only = "research" if backlog and waiting >= backlog else None
+    hold = load_guard_tick(repo, cfg, log)
+    gap = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"])
+    for slot in slots:
+        if hold:
+            return
+        if slot_busy(repo, slot):
+            continue
+        t = claim_task(repo, slot, only)
+        if not t:
+            continue
+        _LOAD["started"] = now()
+        hold = gap > 0  # one start per round when starts are spaced out
+        try:
+            launch_task(repo, cfg, t, slot, sess, log)
+        except Exception as e:
+            log(f"{t['id']}: could not start — {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
+            set_worker_state(repo, slot, status="idle", task=None)
+            requeue(repo, t["id"], slot, "start failed")
+
+
 def cmd_dispatch(a):
     for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
@@ -2921,26 +2956,10 @@ def cmd_dispatch(a):
                     step()
                 except Exception as e:
                     log(f"warning: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}")
-            backlog = int(cfg.get("review_backlog") or 0)
-            waiting = sum(1 for x in repo.all() if x["status"] == "review") if backlog else 0
-            if backlog and waiting >= backlog:
-                slots = []  # the leader is behind on reviews: more output would only pile up
-            hold = load_guard_tick(repo, cfg, log)
-            for slot in slots:
-                if hold or slot_busy(repo, slot):
-                    continue
-                t = claim_task(repo, slot)
-                if not t:
-                    continue
-                _LOAD["started"] = now()
-                # one start per round when starts are spaced out
-                hold = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"]) > 0
-                try:
-                    launch_task(repo, cfg, t, slot, sess, log)
-                except Exception as e:
-                    log(f"{t['id']}: could not start — {str(e).splitlines()[0][:200]}")
-                    set_worker_state(repo, slot, status="idle", task=None)
-                    requeue(repo, t["id"], slot, "start failed")
+            try:
+                dispatch_round(repo, cfg, slots, sess, log)
+            except Exception as e:  # e.g. a file locked for a moment: the next round tries again
+                log(f"warning: {type(e).__name__}: {(str(e).splitlines() or [''])[0][:200]}")
             time.sleep(cfg["poll_sec"])
     except KeyboardInterrupt:
         log("dispatcher stopped")
@@ -3405,8 +3424,11 @@ CARGO_TAG = "created by cargo"
 
 def scratch_roots():
     """Where agents keep temporary work: Claude Code's per-session folders in the temp dir."""
-    base = Path(tempfile.gettempdir()) / "claude"
-    return [base] if base.is_dir() else []
+    temps = [tempfile.gettempdir()]
+    if WIN:  # TMP can point elsewhere in this process than in the agents'
+        temps.append(os.path.join(os.environ.get("LOCALAPPDATA") or str(REAL_HOME / "AppData" / "Local"), "Temp"))
+    seen = {os.path.normcase(os.path.abspath(t)): Path(t) / "claude" for t in temps}
+    return [d for d in seen.values() if d.is_dir()]
 
 
 def last_write(d):
