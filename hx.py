@@ -2285,6 +2285,8 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
             elif status == "error":
                 rc, why = 1, f"{kind} reported an error"
                 break
+            elif status is None and report.exists() and now() - report.stat().st_mtime > 180:
+                break  # hc did not recognise the agent, so no state ever comes: a settled report means it is done
         screen = hc_text("read", "--lines", "300", addr)
         if report.exists():
             out = report.read_text(encoding="utf-8", errors="replace")
