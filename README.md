@@ -185,6 +185,7 @@ hx auth plan acc3 pro        # pro: Carbon·Neon·Claude (rank 3) — Helium·Hy
 - 부하 조절 (`load_guard`): 1분 평균 CPU가 `max_cpu`(85%)를 넘거나, 남은 메모리가 `min_free_ram_gb`(3), 남은 디스크가 `min_free_disk_gb`(20)보다 적으면 새 태스크를 시작하지 않는다. 돌고 있는 태스크는 그대로 둔다. 시작 간격은 `start_gap_sec`(20초). 0이면 그 제한을 끈다.
 - 워커 환경 (`worker_env`): 모든 워커에 넣을 환경 변수. Rust 저장소라면 `{"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_BUILD_JOBS": "3"}`처럼 두면 워크트리마다 생기는 증분 캐시와 디버그 정보를 안 써서 SSD 쓰기가 크게 준다. 워커 프롬프트에도 이 값을 알린다.
 - 낮은 우선순위 (`worker_low_priority`, 기본 켜짐): 워커와 그 빌드는 보통보다 낮은 우선순위로 돌아 화면 작업이 느려지지 않는다.
+- 워커 CPU 몫 (`worker_cpu_share`, 기본 100 = 제한 없음, Windows): 워커와 그 빌드·테스트가 함께 쓸 수 있는 논리 프로세서의 비율(%). 앞쪽 프로세서(빠른 코어)는 화면 작업용으로 비워 둔다. `load_guard`는 새 태스크만 막지만 이 값은 돌고 있는 빌드도 묶어 CPU가 100%로 붙지 않게 한다.
 - 끝난 태스크 터미널 닫기 (`close_task_terminals`, 기본 켜짐): 태스크가 머지·취소·닫힘(`merged`/`cancelled`/`closed`)이 되면(`hx approve`, `hx cancel`, PR 머지 감지) 그 태스크의 워커 터미널(`<저장소>-t-NNN`)과 에이전트 터미널(`<저장소>-t-NNN-agy`)을 `hc kill` + `hc rm`으로 닫아 탭이 쌓이지 않게 한다. 배정기도 10분마다 이 저장소의 태스크 터미널 중 태스크가 끝났거나 없는 것을 정리한다. running/queued/review/failed/pr 태스크, 러너가 살아 있는 태스크, 리더 터미널은 건드리지 않는다. 끄려면 `"close_task_terminals": false`.
 - `"shared_cargo_target": true`면 워커들의 cargo가 저장소당 하나인 `.hx/cargo-target`을 같이 쓴다(`CARGO_TARGET_DIR`가 이미 있으면 그대로). 디스크는 아끼지만 동시 빌드가 잠금으로 줄을 서므로 기본은 꺼짐.
 - herdr 세션: 기본 세션을 쓴다. 따로 쓰려면 `"herdr_session": "hx"` → 보기는 `herdr --session hx`.
