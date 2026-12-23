@@ -3521,6 +3521,8 @@ def janitor(repo, cfg, dry_run=False, log=print):
             continue
         if Path(os.path.commonpath([str(path), str(repo.wt)])) != repo.wt or Path(path) == repo.wt:
             continue  # never outside .hx/wt
+        if kind == "cache" and t and now() - last_write(path) < 1800:
+            continue  # a reviewer or the leader is building in this worktree right now
         size = tree_size(path)
         what = f"{tid} {'worktree' if kind == 'worktree' else os.path.relpath(str(path), str(repo.wt / tid))}"
         if dry_run:
