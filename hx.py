@@ -162,6 +162,9 @@ DEFAULT_CONFIG = {
     "worker_env": {},
     # workers and their builds run below normal priority, so the desktop stays usable
     "worker_low_priority": True,
+    # Windows: workers, their builds and tests together may use this share (percent) of the logical processors. The
+    # first ones (the fast cores) stay free for the desktop. 100 = no limit.
+    "worker_cpu_share": 100,
     # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
     # the dispatcher also sweeps leftovers every 10 minutes
     "close_task_terminals": True,
@@ -2194,7 +2197,7 @@ def agy_interactive(cfg, repo, model):
     return bool(os.environ.get("HC_TERMINAL_ID") and read_json(repo.session, {}).get("mux") == "hc" and hc_bin())
 
 
-def _launcher_script(env, wt, agy, argv, path, low_priority=False):
+def _launcher_script(env, wt, agy, argv, path, low_priority=False, affinity=0):
     """A shell script that sets the account's environment and runs agy → argv to start it with `hc run`.
     (hc starts programs in the core's environment, so the per-account HOME etc. travel in the script.)
     The account vars are always written (and unset when the account has none): the core's environment is not
@@ -2209,6 +2212,8 @@ def _launcher_script(env, wt, agy, argv, path, low_priority=False):
         lines += [f"$env:{k} = {q(v)}" for k, v in keys.items()]
         if low_priority:  # started by the terminal's core, so it does not inherit this process's priority
             lines.append("try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch {}")
+        if affinity:  # everything that the agent starts inherits it
+            lines.append(f"try {{ (Get-Process -Id $PID).ProcessorAffinity = [IntPtr]{affinity} }} catch {{}}")
         lines += [f"Set-Location -LiteralPath {q(wt)}", "& " + " ".join([q(agy)] + [q(a) for a in argv]),
                   "exit $LASTEXITCODE"]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")  # BOM: Windows PowerShell reads UTF-8 with it
@@ -2289,7 +2294,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     script.parent.mkdir(parents=True, exist_ok=True)
     launcher = _launcher_script(worker_env(cfg, repo, account_env(cfg, account)), wt, agent_bin(cfg, kind), argv,
                                 script.with_suffix(".ps1" if WIN else ".sh"),
-                                low_priority=cfg.get("worker_low_priority", True))
+                                low_priority=cfg.get("worker_low_priority", True), affinity=worker_affinity(cfg))
     # The app nests a terminal that has no window label (no herdr.space) under its parent agent in the Agents
     # list. Parent = the leader, so the worker shows up beneath it; --outlive-parent keeps the run going if the
     # leader's program restarts. Without a hc leader it stays a child of this task's terminal.
@@ -3079,6 +3084,7 @@ def cmd_run(a):
     set_worker_state(repo, slot, status="running", task=tid)
     if cfg.get("worker_low_priority", True):
         lower_priority()
+    limit_processors(cfg)
     try:
         process_task(repo, cfg, slot, t)
     except KeyboardInterrupt:
@@ -3704,6 +3710,32 @@ def load_guard_tick(repo, cfg, log):
         _LOAD["why"] = kind
     gap = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"])
     return bool(why) or now() - _LOAD["started"] < gap
+
+
+def worker_affinity(cfg):
+    """The processors for workers as a bit mask (worker_cpu_share), 0 = all. Windows with up to 64 of them."""
+    count = os.cpu_count() or 0
+    try:
+        share = float(cfg.get("worker_cpu_share") or 100)
+    except (TypeError, ValueError):
+        return 0
+    if not WIN or not 0 < share < 100 or not 1 < count <= 64:
+        return 0
+    use = max(1, round(count * share / 100))
+    return ((1 << use) - 1) << (count - use)
+
+
+def limit_processors(cfg):
+    """Keep this process, and what it starts, on the processors for workers."""
+    mask = worker_affinity(cfg)
+    if not mask:
+        return
+    try:
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetProcessAffinityMask(ctypes.c_void_p(k.GetCurrentProcess()), ctypes.c_size_t(mask))
+    except (AttributeError, OSError):
+        pass
 
 
 def lower_priority():

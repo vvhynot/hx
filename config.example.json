@@ -117,6 +117,7 @@
     "scratch_hours": 2,
     "min_free_gb": 60
   },
+  "worker_cpu_share": 100,
   "close_task_terminals": true,
   "shared_cargo_target": false,
   "load_guard": {
