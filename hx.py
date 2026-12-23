@@ -2989,6 +2989,9 @@ def dispatch_round(repo, cfg, slots, sess, log):
     gap = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"])
     if hold:
         return
+    # after the number of slots was lowered, runs on the slots that are gone go on and count too
+    if sum(1 for x in repo.all() if x["status"] == "running") >= len(slots):
+        return
     seen = {}
     skip = {x["id"] for x in repo.all() if x["status"] == "queued" and must_wait(repo, cfg, x, seen)}
     for slot in slots:
