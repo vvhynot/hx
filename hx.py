@@ -1621,10 +1621,11 @@ def quota_wait(name, model):
     return claude_quota_wait(name) if acc_kind(name) == "claude" else agy_quota_wait(name, model)
 
 
-def acquire_account(cfg, model, exclude=(), repo=None):
+def acquire_account(cfg, model, exclude=(), repo=None, peek=False):
     """Pick the least-used signed-in account of the model's agent for this model family.
     Returns (name, wait_until, busy): busy = some account has quota for the model but no free slot right now,
-    so the caller should wait for it instead of falling back to another model."""
+    so the caller should wait for it instead of falling back to another model.
+    peek: only look, take no slot."""
     fam = model_family(model)
     if is_agy_agent(cfg.get("leader_agent")) and "gemini" in model.lower() and cfg.get("leader_account") \
             and (repo is None or leader_mode(repo, cfg)["mode"] == "primary"):
@@ -1661,7 +1662,7 @@ def acquire_account(cfg, model, exclude=(), repo=None):
                    e["runs"], e["last_used"])
             if best_key is None or key < best_key:
                 best, best_key = a, key
-        if best:
+        if best and not peek:
             e = acc_entry(st, best)
             e["inflight"].append({"pid": os.getpid(), "pstart": my_start(), "model": model})
             e["last_used"] = now()
@@ -1826,13 +1827,23 @@ def set_worker_state(repo, worker, **kw):
     write_json(p, d)
 
 
-def claim_task(repo, worker, only_tier=None):
+def must_wait(repo, cfg, t, seen):
+    """The task would only be handed back after its start: no account of its model has a free slot, or the model is
+    fixed and out of quota. Starting it anyway would hold a pane and use up the start gap. `seen` caches a round."""
+    model = t.get("model") or pick_model(cfg, t["tier"])
+    if model not in seen:
+        seen[model] = acquire_account(cfg, model, repo=repo, peek=True)
+    account, wait_until, busy = seen[model]
+    return not account and (busy or bool(wait_until and t.get("model")))
+
+
+def claim_task(repo, worker, only_tier=None, skip=()):
     with flock(repo.lock):
         cands = []
         for t in repo.all():
             if t["status"] != "queued" or not deps_ok(repo, t):
                 continue
-            if only_tier and t.get("tier") != only_tier:
+            if t["id"] in skip or (only_tier and t.get("tier") != only_tier):
                 continue
             if t.get("worker") and t["worker"] != worker:
                 continue
@@ -2894,12 +2905,16 @@ def dispatch_round(repo, cfg, slots, sess, log):
     only = "research" if backlog and waiting >= backlog else None
     hold = load_guard_tick(repo, cfg, log)
     gap = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"])
+    if hold:
+        return
+    seen = {}
+    skip = {x["id"] for x in repo.all() if x["status"] == "queued" and must_wait(repo, cfg, x, seen)}
     for slot in slots:
         if hold:
             return
         if slot_busy(repo, slot):
             continue
-        t = claim_task(repo, slot, only)
+        t = claim_task(repo, slot, only, skip)
         if not t:
             continue
         _LOAD["started"] = now()
