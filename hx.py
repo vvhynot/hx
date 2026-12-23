@@ -23,6 +23,7 @@ import stat
 import subprocess
 import uuid
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -150,7 +151,17 @@ DEFAULT_CONFIG = {
     "pr_sync_sec": 300,
     # delete build caches (target/, build/) in .hx/wt: finished worktrees go entirely; a review/failed task's
     # cache goes after keep_hours (the next attempt rebuilds it). Never running/queued tasks or live runners.
-    "cache_janitor": {"enabled": True, "keep_hours": 6},
+    # Cargo output that agents leave in their temp scratch folders goes after scratch_hours without a write.
+    # Below min_free_gb on the repo's or the temp drive, keep_hours and scratch_hours shrink to 1 hour.
+    "cache_janitor": {"enabled": True, "keep_hours": 6, "scratch_hours": 2, "min_free_gb": 60},
+    # hold back NEW tasks while the machine is busy (running ones go on): CPU percent averaged over a minute,
+    # free memory and free disk space in GB; start_gap_sec between two starts. 0 = no limit.
+    "load_guard": {"max_cpu": 85, "min_free_ram_gb": 3, "min_free_disk_gb": 20, "start_gap_sec": 20},
+    # environment for every worker, e.g. {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": "3"}: worktrees are built
+    # a few times and thrown away, so incremental caches and debug info mostly wear out the SSD
+    "worker_env": {},
+    # workers and their builds run below normal priority, so the desktop stays usable
+    "worker_low_priority": True,
     # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
     # the dispatcher also sweeps leftovers every 10 minutes
     "close_task_terminals": True,
@@ -1775,6 +1786,18 @@ def next_fallback(cfg, t, used):
     return None
 
 
+def build_env_note(cfg):
+    """What the worker must know about the limits its environment sets on builds."""
+    e = cfg.get("worker_env") or {}
+    if not e:
+        return ""
+    return ("\n# Machine limits\nThis machine is shared. Your environment already sets "
+            + ", ".join(f"{k}={v}" for k, v in e.items())
+            + ". Keep these values, also where the task names others. For a speed measurement you may lift a thread "
+              "limit for that one command. Put cargo builds outside your worktree (probes, copies, mutants) in ONE "
+              "shared CARGO_TARGET_DIR in your scratch folder, never one per copy, and delete it when you are done.\n")
+
+
 def build_prompt(t, worker, wt, conflict):
     p = WORKER_PROMPT.format(worker=worker, wt=wt, branch=t["branch"], id=t["id"],
                              title=t["title"], spec=t.get("spec") or "(no further details)",
@@ -1787,7 +1810,7 @@ def build_prompt(t, worker, wt, conflict):
     if conflict:
         p += ("\n# IMPORTANT: merge conflict\nThe base branch was merged into your branch and has conflicts. "
               "Resolve all conflict markers (<<<<<<< ======= >>>>>>>) first, keeping both sides' intent.\n")
-    return p
+    return p + build_env_note(load_config())
 
 
 def set_worker_state(repo, worker, **kw):
@@ -2077,7 +2100,7 @@ def agy_interactive(cfg, repo, model):
     return bool(os.environ.get("HC_TERMINAL_ID") and read_json(repo.session, {}).get("mux") == "hc" and hc_bin())
 
 
-def _launcher_script(env, wt, agy, argv, path):
+def _launcher_script(env, wt, agy, argv, path, low_priority=False):
     """A shell script that sets the account's environment and runs agy → argv to start it with `hc run`.
     (hc starts programs in the core's environment, so the per-account HOME etc. travel in the script.)
     The account vars are always written (and unset when the account has none): the core's environment is not
@@ -2090,11 +2113,15 @@ def _launcher_script(env, wt, agy, argv, path):
         q = lambda x: "'" + str(x).replace("'", "''") + "'"
         lines = [f"Remove-Item Env:{k} -ErrorAction SilentlyContinue" for k in unset]
         lines += [f"$env:{k} = {q(v)}" for k, v in keys.items()]
+        if low_priority:  # started by the terminal's core, so it does not inherit this process's priority
+            lines.append("try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch {}")
         lines += [f"Set-Location -LiteralPath {q(wt)}", "& " + " ".join([q(agy)] + [q(a) for a in argv]),
                   "exit $LASTEXITCODE"]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")  # BOM: Windows PowerShell reads UTF-8 with it
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)]
     lines = [f"unset {k}" for k in unset] + [f"export {k}={shlex.quote(v)}" for k, v in keys.items()]
+    if low_priority:
+        lines.append("renice -n 5 -p $$ >/dev/null 2>&1 || true")
     lines += [f"cd {shlex.quote(str(wt))}", "exec " + " ".join(shlex.quote(x) for x in [agy] + argv)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return ["sh", str(path)]
@@ -2167,7 +2194,8 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     script = repo.dir / "agent" / f"{tid}-a{attempt_no}"
     script.parent.mkdir(parents=True, exist_ok=True)
     launcher = _launcher_script(worker_env(cfg, repo, account_env(cfg, account)), wt, agent_bin(cfg, kind), argv,
-                                script.with_suffix(".ps1" if WIN else ".sh"))
+                                script.with_suffix(".ps1" if WIN else ".sh"),
+                                low_priority=cfg.get("worker_low_priority", True))
     # The app nests a terminal that has no window label (no herdr.space) under its parent agent in the Agents
     # list. Parent = the leader, so the worker shows up beneath it; --outlive-parent keeps the run going if the
     # leader's program restarts. Without a hc leader it stays a child of this task's terminal.
@@ -2897,12 +2925,16 @@ def cmd_dispatch(a):
             waiting = sum(1 for x in repo.all() if x["status"] == "review") if backlog else 0
             if backlog and waiting >= backlog:
                 slots = []  # the leader is behind on reviews: more output would only pile up
+            hold = load_guard_tick(repo, cfg, log)
             for slot in slots:
-                if slot_busy(repo, slot):
+                if hold or slot_busy(repo, slot):
                     continue
                 t = claim_task(repo, slot)
                 if not t:
                     continue
+                _LOAD["started"] = now()
+                # one start per round when starts are spaced out
+                hold = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"]) > 0
                 try:
                     launch_task(repo, cfg, t, slot, sess, log)
                 except Exception as e:
@@ -2934,6 +2966,8 @@ def cmd_run(a):
         print(f"{tid} is '{t['status']}' — nothing to run")
         return
     set_worker_state(repo, slot, status="running", task=tid)
+    if cfg.get("worker_low_priority", True):
+        lower_priority()
     try:
         process_task(repo, cfg, slot, t)
     except KeyboardInterrupt:
@@ -3333,7 +3367,7 @@ def build_caches(repo, wt, depth=3):
 def janitor_plan(repo, cfg, force_age=False):
     """[(tid, kind, path, reason)] — kind 'worktree' (remove the whole worktree) or 'cache' (a build dir)."""
     jc = cfg.get("cache_janitor") or {}
-    keep = float(jc.get("keep_hours", 6)) * 3600
+    keep = janitor_hours(repo, jc)[0] * 3600
     if not repo.wt.is_dir():
         return []
     registered = git_worktree_paths(repo)
@@ -3366,6 +3400,80 @@ def janitor_plan(repo, cfg, force_age=False):
     return plan
 
 
+CARGO_TAG = "created by cargo"
+
+
+def scratch_roots():
+    """Where agents keep temporary work: Claude Code's per-session folders in the temp dir."""
+    base = Path(tempfile.gettempdir()) / "claude"
+    return [base] if base.is_dir() else []
+
+
+def last_write(d):
+    """Newest modification time in the top three levels of a build dir (cargo touches them in every build)."""
+    newest = 0.0
+    level = [_lp(d)]
+    for _ in range(3):
+        below = []
+        for p in level:
+            try:
+                for e in os.scandir(p):
+                    if _is_link(e):
+                        continue
+                    newest = max(newest, e.stat(follow_symlinks=False).st_mtime)
+                    if e.is_dir(follow_symlinks=False):
+                        below.append(e.path)
+            except OSError:
+                pass
+        level = below
+    return newest
+
+
+def scratch_caches(roots, idle_sec, depth=8):
+    """Cargo target dirs in the agents' scratch folders without a write for idle_sec. Only dirs that carry
+    cargo's own CACHEDIR.TAG and a profile dir: sources, results and other tools' caches are never listed."""
+    out = []
+
+    def walk(d, level):
+        try:
+            entries = list(os.scandir(_lp(d)))
+        except OSError:
+            return
+        names = {e.name for e in entries}
+        if "CACHEDIR.TAG" in names:
+            try:
+                tag = (Path(_lp(d)) / "CACHEDIR.TAG").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return
+            if CARGO_TAG in tag and ".rustc_info.json" in names and now() - last_write(d) > idle_sec:
+                out.append(Path(d))
+            return
+        if level < depth:
+            for e in entries:
+                if e.name not in (".git", "node_modules") and not _is_link(e) and e.is_dir(follow_symlinks=False):
+                    walk(Path(d) / e.name, level + 1)
+
+    for r in roots:
+        walk(r, 0)
+    return out
+
+
+def free_gb(path):
+    try:
+        return shutil.disk_usage(str(path)).free / 1024 ** 3
+    except OSError:
+        return float("inf")
+
+
+def janitor_hours(repo, jc):
+    """(keep_hours, scratch_hours), cut to one hour when a drive runs low."""
+    keep, scratch = float(jc.get("keep_hours", 6)), float(jc.get("scratch_hours", 2))
+    low = float(jc.get("min_free_gb", 0) or 0)
+    if low and min(free_gb(repo.root), free_gb(tempfile.gettempdir())) < low:
+        keep, scratch = min(keep, 1.0), min(scratch, 1.0)
+    return keep, scratch
+
+
 def janitor(repo, cfg, dry_run=False, log=print):
     """Delete build caches / finished worktrees in .hx/wt (see janitor_plan). Returns bytes freed (or freeable)."""
     freed, removed_wt = 0, False
@@ -3392,7 +3500,108 @@ def janitor(repo, cfg, dry_run=False, log=print):
             + ("" if ok else f"; {fmt_size(left)} still in use, retrying next round"))
     if removed_wt:
         git(repo.root, "worktree", "prune", check=False)
+    idle = janitor_hours(repo, cfg.get("cache_janitor") or {})[1] * 3600
+    for d in scratch_caches(scratch_roots(), idle):
+        size = tree_size(d)
+        ok = dry_run or rm_tree(d)
+        left = 0 if ok else tree_size(d)
+        freed += size - left
+        log(f"gc: {'would remove' if dry_run else 'removed'} scratch build {d} ({fmt_size(size - left)})")
     return freed
+
+
+# ───────────────────────────── load guard ─────────────────────────────
+
+_LOAD = {"last": None, "samples": [], "started": 0.0, "why": None}
+
+
+def cpu_times():
+    """(busy, total) processor time since boot in any unit, or None."""
+    if WIN:
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        total = kernel.value + user.value  # kernel time includes idle time
+        return total - idle.value, total
+    try:
+        v = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        return sum(v) - v[3] - v[4], sum(v)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def cpu_percent(window=60):
+    """Processor load averaged over the last `window` seconds (None while unknown). Call it regularly."""
+    t = cpu_times()
+    if t is None:
+        try:
+            return min(100.0, 100.0 * os.getloadavg()[0] / (os.cpu_count() or 1))
+        except (OSError, AttributeError):
+            return None
+    s = _LOAD["samples"]
+    s.append((now(), *t))
+    while len(s) > 2 and s[1][0] <= s[-1][0] - window:
+        s.pop(0)
+    span = s[-1][2] - s[0][2]
+    return 100.0 * (s[-1][1] - s[0][1]) / span if span > 0 and s[-1][0] - s[0][0] >= window / 4 else None
+
+
+def free_ram_gb():
+    if WIN:
+        class MemStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                [(n, ctypes.c_ulonglong) for n in ("total", "avail", "tpage", "apage", "tvirt", "avirt", "ext")]
+        m = MemStatus()
+        m.length = ctypes.sizeof(m)
+        return m.avail / 1024 ** 3 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else float("inf")
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024 ** 2
+    except (OSError, ValueError):
+        pass
+    return float("inf")
+
+
+def load_hold(repo, cfg):
+    """Why no new task may start now, or None. Running tasks are never touched."""
+    g = {**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}
+    cpu = cpu_percent()
+    if g["max_cpu"] and cpu is not None and cpu > g["max_cpu"]:
+        return f"CPU {cpu:.0f}% > {g['max_cpu']}%"
+    ram = free_ram_gb()
+    if ram < g["min_free_ram_gb"]:
+        return f"free memory {ram:.1f} GB < {g['min_free_ram_gb']} GB"
+    for p in (repo.root, tempfile.gettempdir()):
+        d = free_gb(p)
+        if d < g["min_free_disk_gb"]:
+            return f"free disk space at {Path(p).anchor or p} {d:.0f} GB < {g['min_free_disk_gb']} GB"
+    return None
+
+
+def load_guard_tick(repo, cfg, log):
+    """True while new tasks must wait; logs when that starts, changes its cause and ends."""
+    why = load_hold(repo, cfg)
+    kind = why and why.split(" ")[0]
+    if kind != _LOAD["why"]:
+        log(f"holding new tasks: {why}" if why else "load is fine again: starting tasks")
+        _LOAD["why"] = kind
+    gap = float({**DEFAULT_CONFIG["load_guard"], **(cfg.get("load_guard") or {})}["start_gap_sec"])
+    return bool(why) or now() - _LOAD["started"] < gap
+
+
+def lower_priority():
+    """This process and everything it starts from now on runs below normal priority."""
+    try:
+        if WIN:
+            k = ctypes.windll.kernel32
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+        else:
+            os.nice(5)
+    except OSError:
+        pass
 
 
 def janitor_tick(repo, cfg, log, every=600):
@@ -3447,7 +3656,9 @@ def cmd_gc(a):
 
 
 def worker_env(cfg, repo, env):
-    """Optional: one cargo target dir per repo shared by all task worktrees (config shared_cargo_target)."""
+    """The config's worker_env, and optionally one cargo target dir per repo shared by all task worktrees
+    (config shared_cargo_target)."""
+    env.update({str(k): str(v) for k, v in (cfg.get("worker_env") or {}).items()})
     if cfg.get("shared_cargo_target") and not env.get("CARGO_TARGET_DIR"):
         env["CARGO_TARGET_DIR"] = str(repo.dir / "cargo-target")
     return env
