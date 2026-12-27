@@ -165,6 +165,9 @@ DEFAULT_CONFIG = {
     # environment for every worker, e.g. {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": "3"}: worktrees are built
     # a few times and thrown away, so incremental caches and debug info mostly wear out the SSD
     "worker_env": {},
+    # share compiled Rust crates between the worktrees with sccache, when it is installed: true, or the cache size
+    # such as "20G" (true = 20G). The dispatcher runs its server; without it a build compiles as usual.
+    "sccache": False,
     # workers and their builds run below normal priority, so the desktop stays usable
     "worker_low_priority": True,
     # Windows: workers, their builds and tests together may use this share (percent) of the logical processors. The
@@ -3080,7 +3083,7 @@ def cmd_dispatch(a):
             for step in (lambda: sync_prs(repo, cfg), lambda: leader_watch(repo, cfg, log),
                          lambda: deliver_leader(repo), lambda: reap_stale_runners(repo, cfg, slots, log),
                          lambda: reconcile(repo, slots, log), lambda: janitor_tick(repo, cfg, log),
-                         lambda: term_sweep_tick(repo, cfg, log)):
+                         lambda: term_sweep_tick(repo, cfg, log), lambda: sccache_tick(cfg, log)):
                 try:
                     step()
                 except Exception as e:
@@ -3835,10 +3838,65 @@ def cmd_gc(a):
     print(f"{'would free' if a.dry_run else 'freed'} {fmt_size(n)}")
 
 
+SCCACHE_PORT = "4391"  # not sccache's own port, so a server of the user keeps its settings
+
+
+def sccache_bin(cfg):
+    if not cfg.get("sccache"):
+        return None
+    b = shutil.which("sccache")
+    if not b and WIN:
+        link = REAL_HOME / "AppData/Local/Microsoft/WinGet/Links/sccache.exe"
+        b = str(link) if link.exists() else None
+    return os.path.realpath(b) if b else None
+
+
+def sccache_up():
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", int(SCCACHE_PORT)), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def sccache_env(cfg):
+    size = cfg.get("sccache")
+    return {"SCCACHE_DIR": str(HX_HOME / "sccache"), "SCCACHE_SERVER_PORT": SCCACHE_PORT,
+            "SCCACHE_CACHE_SIZE": size if isinstance(size, str) else "20G", "SCCACHE_IDLE_TIMEOUT": "0"}
+
+
+def sccache_tick(cfg, log):
+    """Keep the sccache server running. It must not be started by a build: the server would belong to that worker
+    and end with it, under the builds of the others. The compilers are children of the server, so it gets the
+    priority and the processors of a worker."""
+    b = sccache_bin(cfg)
+    if not b or now() - getattr(sccache_tick, "last", 0) < 30:
+        return
+    sccache_tick.last = now()
+    if sccache_up():
+        return
+    env = {**clean_env(), **sccache_env(cfg), "SCCACHE_START_SERVER": "1", "SCCACHE_NO_DAEMON": "1"}
+    env.pop("RUSTC_WRAPPER", None)
+    p = spawn_detached([b], STATE_DIR / "sccache.log", env)
+    if WIN:
+        k = ctypes.windll.kernel32
+        h = ctypes.c_void_p(int(p._handle))
+        if cfg.get("worker_low_priority", True):
+            k.SetPriorityClass(h, ctypes.c_ulong(0x4000))
+        if worker_affinity(cfg):
+            k.SetProcessAffinityMask(h, ctypes.c_size_t(worker_affinity(cfg)))
+    log(f"sccache server started (pid {p.pid})")
+
+
 def worker_env(cfg, repo, env):
     """The config's worker_env, and optionally one cargo target dir per repo shared by all task worktrees
     (config shared_cargo_target)."""
     env.update({str(k): str(v) for k, v in (cfg.get("worker_env") or {}).items()})
+    b = sccache_bin(cfg)
+    if b and sccache_up() and not env.get("RUSTC_WRAPPER"):
+        # a server that dies later: sccache then runs the compiler itself instead of failing the build
+        env.update(sccache_env(cfg), RUSTC_WRAPPER=b, SCCACHE_IGNORE_SERVER_IO_ERROR="1")
     if cfg.get("shared_cargo_target") and not env.get("CARGO_TARGET_DIR"):
         env["CARGO_TARGET_DIR"] = str(repo.dir / "cargo-target")
     return env
