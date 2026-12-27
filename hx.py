@@ -2313,9 +2313,10 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     report.unlink(missing_ok=True)
     full = (prompt + f"\n\nWhen you are completely done, write your final report (in the format asked above) to "
             f"this file: {report}\nThen stop and wait. Do not ask questions; nobody will answer.")
-    if kind in ("claude", "pi"):
-        # Windows .cmd shims cut a multi-line argument at its first newline: give them the task as a file and
-        # a one-line instruction
+    if kind in ("claude", "pi") or WIN:
+        # Windows .cmd shims cut a multi-line argument at its first newline, and Windows PowerShell splits an
+        # argument at the double quotes in it (agy: `unexpected argument`): give them the task as a file and a
+        # one-line instruction
         pfile = repo.dir / "prompts" / f"{tid}-a{attempt_no}.md"
         pfile.parent.mkdir(parents=True, exist_ok=True)
         pfile.write_text(full, encoding="utf-8")
@@ -2338,7 +2339,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
             + [ask]
     else:
         argv = (["--model", m] if m not in ("", "default") else []) + ["--dangerously-skip-permissions",
-                "--add-dir", str(wt), "-i", full]
+                "--add-dir", str(wt)] + (["--add-dir", str(pfile.parent), "-i", ask] if WIN else ["-i", full])
     script = repo.dir / "agent" / f"{tid}-a{attempt_no}"
     script.parent.mkdir(parents=True, exist_ok=True)
     launcher = _launcher_script(worker_env(cfg, repo, account_env(cfg, account)), wt, agent_bin(cfg, kind), argv,
