@@ -96,6 +96,8 @@ DEFAULT_CONFIG = {
     # same for Claude Code workers (`claude:*` models): an interactive claude in a child terminal listed under the
     # leader in the herdr app instead of `claude -p`. Needs the hc backend; also settable per repo.
     "claude_interactive": False,
+    # same for pi workers (`pi:*` models)
+    "pi_interactive": False,
     # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
     "accounts": [],
     # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
@@ -2186,9 +2188,10 @@ def kill_tree(proc, job=None, hard=False):
 
 
 def agy_interactive(cfg, repo, model):
-    """True if this run should use an interactive agent (agy / claude) in a child hc terminal
+    """True if this run should use an interactive agent (agy / claude / pi) in a child hc terminal
     (see run_agent_interactive)."""
-    key = {"antigravity": "agy_interactive", "claude": "claude_interactive"}.get(parse_model(model)[0])
+    key = {"antigravity": "agy_interactive", "claude": "claude_interactive",
+           "pi": "pi_interactive"}.get(parse_model(model)[0])
     if not key:
         return False
     on = read_json(repo.settings_path, {}).get(key, cfg.get(key))
@@ -2269,12 +2272,18 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     report.unlink(missing_ok=True)
     full = (prompt + f"\n\nWhen you are completely done, write your final report (in the format asked above) to "
             f"this file: {report}\nThen stop and wait. Do not ask questions; nobody will answer.")
-    if kind == "claude":
-        # Windows .cmd shims cut a multi-line argument at its first newline: give claude the task as a file and
+    if kind in ("claude", "pi"):
+        # Windows .cmd shims cut a multi-line argument at its first newline: give them the task as a file and
         # a one-line instruction
         pfile = repo.dir / "prompts" / f"{tid}-a{attempt_no}.md"
         pfile.parent.mkdir(parents=True, exist_ok=True)
         pfile.write_text(full, encoding="utf-8")
+        ask = (f"Read the file {pfile} and carry out the task it describes exactly, including where it says to "
+               f"write the final report.")
+    if kind == "pi":
+        # --no-approve: what `pi -p` does too, and no "trust this project?" dialog
+        argv = ["--no-session", "--no-approve"] + (["--model", m] if m not in ("", "default") else []) + [ask]
+    elif kind == "claude":
         try:
             claude_seed_config(account, wt, repo.root)
         except OSError as e:
@@ -2285,8 +2294,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
         # no --add-dir: it asks "do you trust this directory?" for every new one, and bypass mode doesn't need it
         argv = ["--dangerously-skip-permissions"] \
             + (["--model", mm] if mm not in ("", "default") else []) + (["--effort", effort] if effort else []) \
-            + [f"Read the file {pfile} and carry out the task it describes exactly, including where it says to "
-               f"write the final report."]
+            + [ask]
     else:
         argv = (["--model", m] if m not in ("", "default") else []) + ["--dangerously-skip-permissions",
                 "--add-dir", str(wt), "-i", full]
@@ -2310,7 +2318,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     limit = duration_sec(cfg["task_timeout"]) + 120
     start, seen_working, done_at, blocked_at = now(), False, None, None
     status, cancelled, timed_out, rc, why = None, False, False, 0, ""
-    at_accept, last_peek, lost_at = False, 0, None
+    at_accept, last_peek, lost_at, error_at = False, 0, None, None
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
         print(f"▶ interactive {kind} in terminal {addr} (listed under the leader in the app); report → {report.name}")
@@ -2351,6 +2359,8 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                                   f"once with CLAUDE_CONFIG_DIR={acc_dir(account) / 'claude'} claude "
                                   f"--dangerously-skip-permissions")
                     break
+            if status != "error":
+                error_at = None
             if status == "working":
                 seen_working, done_at, blocked_at = True, None, None
             elif status in ("done", "idle") and (seen_working or info.get("turn", 0) >= 1):
@@ -2363,11 +2373,17 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                     rc, why = 1, f"{kind} is waiting at a dialog (see its terminal)"
                     break
             elif status == "error":
+                error_at = error_at or now()
+                if kind == "pi" and now() - error_at < 60:
+                    continue  # pi retries a passing API error by itself
                 rc, why = 1, f"{kind} reported an error"
                 break
             elif status is None and report.exists() and now() - report.stat().st_mtime > 180:
                 break  # hc did not recognise the agent, so no state ever comes: a settled report means it is done
         screen = hc_text("read", "--lines", "300", addr)
+        if kind == "pi" and not (why or cancelled or timed_out or report.exists()):
+            # pi also goes back to its prompt after an API error or an answer cut off at the output limit
+            rc, why = 1, "pi ended its turn without writing the report"
         if report.exists():
             out = report.read_text(encoding="utf-8", errors="replace")
         else:
