@@ -174,8 +174,8 @@ DEFAULT_CONFIG = {
     # first ones (the fast cores) stay free for the desktop. 100 = no limit.
     "worker_cpu_share": 100,
     # with worker_cpu_share: give the workers the first processors instead and leave the last (slow) ones free. On
-    # processors with fast and slow cores a build then takes little more than half the time. Choose a share that
-    # holds the fast cores only: Windows puts low-priority work on the slow ones of its set and leaves the fast idle.
+    # processors with fast and slow cores a build then takes little more than half the time. The share may reach into
+    # the slow cores: the dispatcher tells Windows not to keep the low-priority builds on those (`fast_cores_too`).
     "worker_cpu_fast_first": False,
     # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
     # the dispatcher also sweeps leftovers every 10 minutes
@@ -3067,6 +3067,8 @@ def cmd_dispatch(a):
         print(f"[{ts()}] {msg}", flush=True)
 
     log(f"hx dispatch · {repo.root}")
+    if WIN:
+        threading.Thread(target=fast_cores_loop, daemon=True).start()
     src_mtime = os.path.getmtime(__file__)
     try:
         while True:
@@ -3771,6 +3773,50 @@ def limit_processors(cfg):
         k.SetProcessAffinityMask(ctypes.c_void_p(k.GetCurrentProcess()), ctypes.c_size_t(mask))
     except (AttributeError, OSError):
         pass
+
+
+def fast_cores_too(cfg, seen):
+    """Windows runs low-priority processes on the slow cores of their set and leaves the fast ones idle. Mark the
+    workers' processes (known by their set of processors) as HighQoS: they fill the fast cores first, then the slow
+    ones, and still give way to everything of normal priority. Children do not inherit the mark, so this runs
+    every two seconds; `seen` holds the processes that are done."""
+    mask = worker_affinity(cfg)
+    if not mask or not cfg.get("worker_cpu_fast_first"):
+        return 0
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = ctypes.c_void_p
+    ids, got = (ctypes.c_ulong * 8192)(), ctypes.c_ulong()
+    if not k.K32EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(got)):
+        return 0
+    alive = set(ids[:got.value // 4])
+    seen &= alive
+    done = 0
+    for pid in alive - seen:
+        seen.add(pid)
+        h = k.OpenProcess(0x1200, False, pid)  # PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        h = ctypes.c_void_p(h)
+        own, system = ctypes.c_size_t(), ctypes.c_size_t()
+        if k.GetProcessAffinityMask(h, ctypes.byref(own), ctypes.byref(system)) and own.value == mask:
+            state = (ctypes.c_ulong * 3)(1, 1, 0)  # version, control EXECUTION_SPEED, throttling off
+            done += bool(k.SetProcessInformation(h, 4, state, 12))  # ProcessPowerThrottling
+        k.CloseHandle(h)
+    return done
+
+
+def fast_cores_loop():
+    seen, n = set(), 0
+    while True:
+        try:
+            if n % 30 == 0:
+                cfg = load_config()
+                seen.clear()  # a process that got its processors after it was seen, or a number that is used again
+            fast_cores_too(cfg, seen)
+        except Exception:  # never the reason for a dispatcher to stop
+            pass
+        n += 1
+        time.sleep(2)
 
 
 def lower_priority():
