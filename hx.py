@@ -14,6 +14,7 @@ import datetime
 import fnmatch
 import hashlib
 import json
+import marshal
 import os
 import re
 import shlex
@@ -851,6 +852,9 @@ def hc_close_workspace(repo, sess):
 
 # ───────────────────────────── repo / tasks ─────────────────────────────
 
+_TASKS = {}  # folder -> {file name: ((mtime, size), task)}, see Repo.all
+
+
 class Repo:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -897,10 +901,31 @@ class Repo:
         write_json(self.tpath(t["id"]), t)
 
     def all(self):
-        out = []
-        for p in sorted(self.tasks.glob("T-*.json")):
-            t = read_json(p)
+        """Every task, in the order of the file names. The dispatcher asks several times every few seconds and a
+        repo has hundreds of finished tasks: only files that changed are opened (each opening costs a virus scan
+        on Windows). The caller gets its own copies."""
+        out, files = [], {}
+        try:
+            with os.scandir(self.tasks) as entries:
+                for e in entries:
+                    if e.name.startswith("T-") and e.name.endswith(".json"):
+                        st = e.stat()
+                        files[e.name] = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return out
+        cache = _TASKS.setdefault(str(self.tasks), {})
+        for name in set(cache) - set(files):
+            cache.pop(name, None)
+        for name in sorted(files):
+            known = cache.get(name)
+            if known and known[0] == files[name]:
+                out.append(marshal.loads(known[1]))
+                continue
+            t = read_json(self.tasks / name)
             if t:
+                # a file written a moment ago may change again within one tick of the clock: read it again next time
+                if time.time_ns() - files[name][0] > 2_000_000_000:
+                    cache[name] = (files[name], marshal.dumps(t))
                 out.append(t)
         return out
 
