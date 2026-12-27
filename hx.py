@@ -2361,6 +2361,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     start, seen_working, done_at, blocked_at = now(), False, None, None
     status, cancelled, timed_out, rc, why = None, False, False, 0, ""
     at_accept, last_peek, lost_at, error_at = False, 0, None, None
+    asked = 0  # how often pi was asked for the report it did not write
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
         print(f"▶ interactive {kind} in terminal {addr} (listed under the leader in the app); report → {report.name}")
@@ -2408,6 +2409,14 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
             elif status in ("done", "idle") and (seen_working or info.get("turn", 0) >= 1):
                 done_at = done_at or now()
                 if now() - done_at >= (3 if report.exists() else 8):
+                    # pi often ends with its report on the screen only, or stops in the middle: ask for the file
+                    if kind == "pi" and not report.exists() and asked < 2:
+                        asked += 1
+                        log.write(f"\n===== {ts()} no report file yet, asked for it ({asked}) =====\n")
+                        hc_send(addr, f"Your report file is missing. If the task is not finished, finish it first. "
+                                      f"Then write the final report to {report} and stop.")
+                        done_at = now() + 30  # time to start working again
+                        continue
                     break
             elif status == "blocked":
                 blocked_at = blocked_at or now()
