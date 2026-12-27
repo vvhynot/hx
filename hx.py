@@ -98,6 +98,9 @@ DEFAULT_CONFIG = {
     "claude_interactive": False,
     # same for pi workers (`pi:*` models)
     "pi_interactive": False,
+    # services that answer one request at a time per key: the pi workers of an account take turns there, so with
+    # 2 account_slots one worker thinks while the other runs its tools (pi/one-request.ts)
+    "pi_one_request_hosts": ["inference.coralbricks.ai"],
     # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
     "accounts": [],
     # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
@@ -1324,7 +1327,13 @@ def account_env(cfg, name):
             env[var] = str(d / sub)
     elif kind == "pi":
         env["PI_CODING_AGENT_DIR"] = str(d)
+        env["HX_ONE_REQUEST_HOSTS"] = ",".join(cfg.get("pi_one_request_hosts") or [])
     return env
+
+
+def pi_ext_args():
+    f = SRC_DIR / "pi" / "one-request.ts"
+    return ["-e", str(f)] if f.exists() else []
 
 
 def agent_cmd(cfg, model, prompt, wt):
@@ -1348,7 +1357,7 @@ def agent_cmd(cfg, model, prompt, wt):
     if kind == "opencode":
         return [b, "run"] + (["--model", m] if opt else []) + [prompt]
     if kind == "pi":
-        return [b, "-p", "--no-session"] + (["--model", m] if opt else []) + [prompt]
+        return [b, "-p", "--no-session"] + pi_ext_args() + (["--model", m] if opt else []) + [prompt]
     die(f"unknown agent '{kind}'")
 
 
@@ -2282,7 +2291,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                f"write the final report.")
     if kind == "pi":
         # --no-approve: what `pi -p` does too, and no "trust this project?" dialog
-        argv = ["--no-session", "--no-approve"] + (["--model", m] if m not in ("", "default") else []) + [ask]
+        argv = ["--no-session", "--no-approve"] + pi_ext_args() + (["--model", m] if m not in ("", "default") else []) + [ask]
     elif kind == "claude":
         try:
             claude_seed_config(account, wt, repo.root)
