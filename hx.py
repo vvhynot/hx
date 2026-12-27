@@ -171,7 +171,8 @@ DEFAULT_CONFIG = {
     # first ones (the fast cores) stay free for the desktop. 100 = no limit.
     "worker_cpu_share": 100,
     # with worker_cpu_share: give the workers the first processors instead and leave the last (slow) ones free. On
-    # processors with fast and slow cores a build then takes little more than half the time.
+    # processors with fast and slow cores a build then takes little more than half the time. Choose a share that
+    # holds the fast cores only: Windows puts low-priority work on the slow ones of its set and leaves the fast idle.
     "worker_cpu_fast_first": False,
     # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
     # the dispatcher also sweeps leftovers every 10 minutes
