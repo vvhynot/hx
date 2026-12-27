@@ -96,6 +96,11 @@ DEFAULT_CONFIG = {
     # same for Claude Code workers (`claude:*` models): an interactive claude in a child terminal listed under the
     # leader in the herdr app instead of `claude -p`. Needs the hc backend; also settable per repo.
     "claude_interactive": False,
+    # same for pi workers (`pi:*` models)
+    "pi_interactive": False,
+    # services that answer one request at a time per key: the pi workers of an account take turns there, so with
+    # 2 account_slots one worker thinks while the other runs its tools (pi/one-request.ts)
+    "pi_one_request_hosts": ["inference.coralbricks.ai"],
     # worker accounts, in order (`hx auth add` appends; `hx auth renumber` closes gaps)
     "accounts": [],
     # agent CLI binaries when they are not on PATH: {"codex": "/path/to/codex"}
@@ -160,11 +165,18 @@ DEFAULT_CONFIG = {
     # environment for every worker, e.g. {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": "3"}: worktrees are built
     # a few times and thrown away, so incremental caches and debug info mostly wear out the SSD
     "worker_env": {},
+    # share compiled Rust crates between the worktrees with sccache, when it is installed: true, or the cache size
+    # such as "20G" (true = 20G). The dispatcher runs its server; without it a build compiles as usual.
+    "sccache": False,
     # workers and their builds run below normal priority, so the desktop stays usable
     "worker_low_priority": True,
     # Windows: workers, their builds and tests together may use this share (percent) of the logical processors. The
     # first ones (the fast cores) stay free for the desktop. 100 = no limit.
     "worker_cpu_share": 100,
+    # with worker_cpu_share: give the workers the first processors instead and leave the last (slow) ones free. On
+    # processors with fast and slow cores a build then takes little more than half the time. Choose a share that
+    # holds the fast cores only: Windows puts low-priority work on the slow ones of its set and leaves the fast idle.
+    "worker_cpu_fast_first": False,
     # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
     # the dispatcher also sweeps leftovers every 10 minutes
     "close_task_terminals": True,
@@ -1322,7 +1334,13 @@ def account_env(cfg, name):
             env[var] = str(d / sub)
     elif kind == "pi":
         env["PI_CODING_AGENT_DIR"] = str(d)
+        env["HX_ONE_REQUEST_HOSTS"] = ",".join(cfg.get("pi_one_request_hosts") or [])
     return env
+
+
+def pi_ext_args():
+    f = SRC_DIR / "pi" / "one-request.ts"
+    return ["-e", str(f)] if f.exists() else []
 
 
 def agent_cmd(cfg, model, prompt, wt):
@@ -1346,7 +1364,7 @@ def agent_cmd(cfg, model, prompt, wt):
     if kind == "opencode":
         return [b, "run"] + (["--model", m] if opt else []) + [prompt]
     if kind == "pi":
-        return [b, "-p", "--no-session"] + (["--model", m] if opt else []) + [prompt]
+        return [b, "-p", "--no-session"] + pi_ext_args() + (["--model", m] if opt else []) + [prompt]
     die(f"unknown agent '{kind}'")
 
 
@@ -2186,9 +2204,10 @@ def kill_tree(proc, job=None, hard=False):
 
 
 def agy_interactive(cfg, repo, model):
-    """True if this run should use an interactive agent (agy / claude) in a child hc terminal
+    """True if this run should use an interactive agent (agy / claude / pi) in a child hc terminal
     (see run_agent_interactive)."""
-    key = {"antigravity": "agy_interactive", "claude": "claude_interactive"}.get(parse_model(model)[0])
+    key = {"antigravity": "agy_interactive", "claude": "claude_interactive",
+           "pi": "pi_interactive"}.get(parse_model(model)[0])
     if not key:
         return False
     on = read_json(repo.settings_path, {}).get(key, cfg.get(key))
@@ -2269,12 +2288,18 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     report.unlink(missing_ok=True)
     full = (prompt + f"\n\nWhen you are completely done, write your final report (in the format asked above) to "
             f"this file: {report}\nThen stop and wait. Do not ask questions; nobody will answer.")
-    if kind == "claude":
-        # Windows .cmd shims cut a multi-line argument at its first newline: give claude the task as a file and
+    if kind in ("claude", "pi"):
+        # Windows .cmd shims cut a multi-line argument at its first newline: give them the task as a file and
         # a one-line instruction
         pfile = repo.dir / "prompts" / f"{tid}-a{attempt_no}.md"
         pfile.parent.mkdir(parents=True, exist_ok=True)
         pfile.write_text(full, encoding="utf-8")
+        ask = (f"Read the file {pfile} and carry out the task it describes exactly, including where it says to "
+               f"write the final report.")
+    if kind == "pi":
+        # --no-approve: what `pi -p` does too, and no "trust this project?" dialog
+        argv = ["--no-session", "--no-approve"] + pi_ext_args() + (["--model", m] if m not in ("", "default") else []) + [ask]
+    elif kind == "claude":
         try:
             claude_seed_config(account, wt, repo.root)
         except OSError as e:
@@ -2285,8 +2310,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
         # no --add-dir: it asks "do you trust this directory?" for every new one, and bypass mode doesn't need it
         argv = ["--dangerously-skip-permissions"] \
             + (["--model", mm] if mm not in ("", "default") else []) + (["--effort", effort] if effort else []) \
-            + [f"Read the file {pfile} and carry out the task it describes exactly, including where it says to "
-               f"write the final report."]
+            + [ask]
     else:
         argv = (["--model", m] if m not in ("", "default") else []) + ["--dangerously-skip-permissions",
                 "--add-dir", str(wt), "-i", full]
@@ -2310,7 +2334,7 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
     limit = duration_sec(cfg["task_timeout"]) + 120
     start, seen_working, done_at, blocked_at = now(), False, None, None
     status, cancelled, timed_out, rc, why = None, False, False, 0, ""
-    at_accept, last_peek, lost_at = False, 0, None
+    at_accept, last_peek, lost_at, error_at = False, 0, None, None
     with open(log_path, "a") as log:
         log.write(f"\n===== {ts()} attempt {attempt_no} | {worker} | {model} | {account} | interactive {addr} =====\n")
         print(f"▶ interactive {kind} in terminal {addr} (listed under the leader in the app); report → {report.name}")
@@ -2351,6 +2375,8 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                                   f"once with CLAUDE_CONFIG_DIR={acc_dir(account) / 'claude'} claude "
                                   f"--dangerously-skip-permissions")
                     break
+            if status != "error":
+                error_at = None
             if status == "working":
                 seen_working, done_at, blocked_at = True, None, None
             elif status in ("done", "idle") and (seen_working or info.get("turn", 0) >= 1):
@@ -2363,11 +2389,17 @@ def run_agent_interactive(cfg, repo, t, worker, wt, prompt, model, account, atte
                     rc, why = 1, f"{kind} is waiting at a dialog (see its terminal)"
                     break
             elif status == "error":
+                error_at = error_at or now()
+                if kind == "pi" and now() - error_at < 60:
+                    continue  # pi retries a passing API error by itself
                 rc, why = 1, f"{kind} reported an error"
                 break
             elif status is None and report.exists() and now() - report.stat().st_mtime > 180:
                 break  # hc did not recognise the agent, so no state ever comes: a settled report means it is done
         screen = hc_text("read", "--lines", "300", addr)
+        if kind == "pi" and not (why or cancelled or timed_out or report.exists()):
+            # pi also goes back to its prompt after an API error or an answer cut off at the output limit
+            rc, why = 1, "pi ended its turn without writing the report"
         if report.exists():
             out = report.read_text(encoding="utf-8", errors="replace")
         else:
@@ -3051,7 +3083,7 @@ def cmd_dispatch(a):
             for step in (lambda: sync_prs(repo, cfg), lambda: leader_watch(repo, cfg, log),
                          lambda: deliver_leader(repo), lambda: reap_stale_runners(repo, cfg, slots, log),
                          lambda: reconcile(repo, slots, log), lambda: janitor_tick(repo, cfg, log),
-                         lambda: term_sweep_tick(repo, cfg, log)):
+                         lambda: term_sweep_tick(repo, cfg, log), lambda: sccache_tick(cfg, log)):
                 try:
                     step()
                 except Exception as e:
@@ -3725,7 +3757,7 @@ def worker_affinity(cfg):
     if not WIN or not 0 < share < 100 or not 1 < count <= 64:
         return 0
     use = max(1, round(count * share / 100))
-    return ((1 << use) - 1) << (count - use)
+    return ((1 << use) - 1) << (0 if cfg.get("worker_cpu_fast_first") else count - use)
 
 
 def limit_processors(cfg):
@@ -3806,10 +3838,65 @@ def cmd_gc(a):
     print(f"{'would free' if a.dry_run else 'freed'} {fmt_size(n)}")
 
 
+SCCACHE_PORT = "4391"  # not sccache's own port, so a server of the user keeps its settings
+
+
+def sccache_bin(cfg):
+    if not cfg.get("sccache"):
+        return None
+    b = shutil.which("sccache")
+    if not b and WIN:
+        link = REAL_HOME / "AppData/Local/Microsoft/WinGet/Links/sccache.exe"
+        b = str(link) if link.exists() else None
+    return os.path.realpath(b) if b else None
+
+
+def sccache_up():
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", int(SCCACHE_PORT)), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def sccache_env(cfg):
+    size = cfg.get("sccache")
+    return {"SCCACHE_DIR": str(HX_HOME / "sccache"), "SCCACHE_SERVER_PORT": SCCACHE_PORT,
+            "SCCACHE_CACHE_SIZE": size if isinstance(size, str) else "20G", "SCCACHE_IDLE_TIMEOUT": "0"}
+
+
+def sccache_tick(cfg, log):
+    """Keep the sccache server running. It must not be started by a build: the server would belong to that worker
+    and end with it, under the builds of the others. The compilers are children of the server, so it gets the
+    priority and the processors of a worker."""
+    b = sccache_bin(cfg)
+    if not b or now() - getattr(sccache_tick, "last", 0) < 30:
+        return
+    sccache_tick.last = now()
+    if sccache_up():
+        return
+    env = {**clean_env(), **sccache_env(cfg), "SCCACHE_START_SERVER": "1", "SCCACHE_NO_DAEMON": "1"}
+    env.pop("RUSTC_WRAPPER", None)
+    p = spawn_detached([b], STATE_DIR / "sccache.log", env)
+    if WIN:
+        k = ctypes.windll.kernel32
+        h = ctypes.c_void_p(int(p._handle))
+        if cfg.get("worker_low_priority", True):
+            k.SetPriorityClass(h, ctypes.c_ulong(0x4000))
+        if worker_affinity(cfg):
+            k.SetProcessAffinityMask(h, ctypes.c_size_t(worker_affinity(cfg)))
+    log(f"sccache server started (pid {p.pid})")
+
+
 def worker_env(cfg, repo, env):
     """The config's worker_env, and optionally one cargo target dir per repo shared by all task worktrees
     (config shared_cargo_target)."""
     env.update({str(k): str(v) for k, v in (cfg.get("worker_env") or {}).items()})
+    b = sccache_bin(cfg)
+    if b and sccache_up() and not env.get("RUSTC_WRAPPER"):
+        # a server that dies later: sccache then runs the compiler itself instead of failing the build
+        env.update(sccache_env(cfg), RUSTC_WRAPPER=b, SCCACHE_IGNORE_SERVER_IO_ERROR="1")
     if cfg.get("shared_cargo_target") and not env.get("CARGO_TARGET_DIR"):
         env["CARGO_TARGET_DIR"] = str(repo.dir / "cargo-target")
     return env
