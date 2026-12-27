@@ -118,6 +118,7 @@
     "min_free_gb": 60
   },
   "worker_cpu_share": 100,
+  "worker_cpu_fast_first": false,
   "close_task_terminals": true,
   "shared_cargo_target": false,
   "load_guard": {

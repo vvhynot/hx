@@ -170,6 +170,9 @@ DEFAULT_CONFIG = {
     # Windows: workers, their builds and tests together may use this share (percent) of the logical processors. The
     # first ones (the fast cores) stay free for the desktop. 100 = no limit.
     "worker_cpu_share": 100,
+    # with worker_cpu_share: give the workers the first processors instead and leave the last (slow) ones free. On
+    # processors with fast and slow cores a build then takes little more than half the time.
+    "worker_cpu_fast_first": False,
     # close a task's worker/agent terminals (hc `<repo>-t-NNN`, `-agy`) once it is merged/cancelled/closed;
     # the dispatcher also sweeps leftovers every 10 minutes
     "close_task_terminals": True,
@@ -3750,7 +3753,7 @@ def worker_affinity(cfg):
     if not WIN or not 0 < share < 100 or not 1 < count <= 64:
         return 0
     use = max(1, round(count * share / 100))
-    return ((1 << use) - 1) << (count - use)
+    return ((1 << use) - 1) << (0 if cfg.get("worker_cpu_fast_first") else count - use)
 
 
 def limit_processors(cfg):
